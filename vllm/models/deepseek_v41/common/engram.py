@@ -1081,12 +1081,11 @@ def _safetensors_entry(path: Path, name: str) -> tuple[int, list[int], str]:
 
 def _map_rows(
     path: Path, offset: int, row_bytes: int, num_rows: int
-) -> tuple[mmap.mmap, torch.Tensor, int]:
+) -> tuple[mmap.mmap, torch.Tensor]:
     """Map ``num_rows`` rows of ``row_bytes`` at ``offset`` as a uint8 tensor.
 
     Copy-on-write, so the tensor is writable for torch without ever being
-    written: every page stays a clean, reclaimable page-cache page. Also
-    returns the first row's byte offset in the mapping.
+    written: every page stays a clean, reclaimable page-cache page.
     """
     start = offset - offset % mmap.ALLOCATIONGRANULARITY
     length = offset - start + num_rows * row_bytes
@@ -1098,7 +1097,7 @@ def _map_rows(
     rows = torch.frombuffer(
         mapping, dtype=torch.uint8, count=num_rows * row_bytes, offset=offset - start
     )
-    return mapping, rows.view(num_rows, row_bytes), offset - start
+    return mapping, rows.view(num_rows, row_bytes)
 
 
 class EngramDiskTable:
@@ -1111,14 +1110,10 @@ class EngramDiskTable:
     or runs before the forward so that any CUDA graph replays its rows.
     """
 
-    # Lookups of up to this many distinct rows queue all their page reads
-    # before touching any. The mapping is MADV_RANDOM, so otherwise every cold
-    # row is one synchronous page fault after another; a decode step's rows
-    # then cost one device round trip instead of one per row.
-    READ_AHEAD_MAX_ROWS = 4096
-    # Larger (prefill) lookups split their copies over this many threads
-    # instead: one hint per row would cost more than it saves once most rows
-    # are cached, while the copies fault cold rows in concurrently for free.
+    # Lookups of more than this many distinct rows (prefill) split their copies
+    # over PARALLEL_READ_THREADS threads, so their cold rows fault in
+    # concurrently. Smaller (decode) lookups copy on the calling thread.
+    PARALLEL_READ_MIN_ROWS = 4096
     PARALLEL_READ_THREADS = 16
 
     def __init__(
@@ -1130,8 +1125,6 @@ class EngramDiskTable:
         self.weight: torch.Tensor | None = None
         self.scales: torch.Tensor | None = None
         self._mappings: list[mmap.mmap] = []
-        # Per mapping: the first row's byte offset in it and the row width.
-        self._row_layout: list[tuple[int, int]] = []
         host = {"device": "cpu", "pin_memory": True}
         self._host_ids = torch.empty(max_rows, dtype=torch.int64, **host)
         self._host_compact = torch.empty(max_rows, dtype=torch.int64, **host)
@@ -1197,15 +1190,12 @@ class EngramDiskTable:
                 )
             if row_start + num_rows > shape[0]:
                 raise ValueError(f"Engram disk_offload: {key} has {shape[0]} rows")
-            mapping, rows, base = _map_rows(
-                path, offset + row_start * width, width, num_rows
-            )
+            mapping, rows = _map_rows(path, offset + row_start * width, width, num_rows)
             if width == self.scale_dim and sys.platform == "linux":
                 # The scales are 1/32 of the table: read them into the page
                 # cache now, so that a cold row costs one read instead of two.
                 mapping.madvise(mmap.MADV_WILLNEED)
             self._mappings.append(mapping)
-            self._row_layout.append((base, width))
             mapped.append(rows)
         self.weight, self.scales = mapped
         self.num_rows = num_rows
@@ -1231,9 +1221,7 @@ class EngramDiskTable:
         rows = rows[skip:]
         count = rows.numel()
         torch.sub(inverse, skip, out=self._host_compact[:n])
-        if count <= self.READ_AHEAD_MAX_ROWS:
-            if count:
-                self._read_ahead(rows)
+        if count <= self.PARALLEL_READ_MIN_ROWS:
             torch.index_select(self.weight, 0, rows, out=self._host_weight[:count])
             torch.index_select(self.scales, 0, rows, out=self._host_scales[:count])
         else:
@@ -1266,25 +1254,6 @@ class EngramDiskTable:
 
         # Consume the iterator: it re-raises a worker's exception.
         list(_disk_read_pool().map(copy, range(0, count, step)))
-
-    def _read_ahead(self, rows: torch.Tensor) -> None:
-        """Queue the page-cache reads of sorted distinct ``rows`` in every plane.
-
-        MADV_WILLNEED starts the reads without waiting for them, so the copies
-        that follow find each page cached or already in flight.
-        """
-        if sys.platform != "linux":
-            return
-        page = mmap.PAGESIZE
-        for mapping, (base, width) in zip(self._mappings, self._row_layout):
-            start = base + rows * width
-            first = start // page
-            last = (start + width - 1) // page
-            # Merge rows on the same or adjacent pages into one hint.
-            run = torch.ones_like(first, dtype=torch.bool)
-            run[1:] = first[1:] > last[:-1] + 1
-            for lo, hi in zip(first[run].tolist(), last[run.roll(-1)].tolist()):
-                mapping.madvise(mmap.MADV_WILLNEED, lo * page, (hi - lo + 1) * page)
 
 
 class ParallelEngramEmbedding(nn.Module):

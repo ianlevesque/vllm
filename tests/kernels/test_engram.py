@@ -1156,56 +1156,6 @@ def test_engram_disk_offload_prestaged_full_graph_replay(tmp_path, monkeypatch):
         assert torch.equal(consumed, expected)
 
 
-def test_engram_disk_offload_read_ahead_hints_each_page_run(tmp_path):
-    """Read-ahead hints cover exactly the pages of the requested rows, with
-    rows on the same or adjacent pages merged into one hint."""
-    import mmap
-
-    from vllm.models.deepseek_v41.common.engram import EngramDiskTable, _map_rows
-
-    row_bytes, num_rows, header = 256, 4096, 1000
-    path = tmp_path / "rows.bin"
-    path.write_bytes(bytes(header) + bytes(range(256)) * num_rows)
-    mapping, rows, base = _map_rows(path, header, row_bytes, num_rows)
-    assert base == header % mmap.ALLOCATIONGRANULARITY
-    assert torch.equal(rows[5], torch.arange(256, dtype=torch.uint8))
-
-    calls: list[tuple[int, int]] = []
-
-    class Recorder:
-        def madvise(self, option, start, length):
-            assert option == mmap.MADV_WILLNEED
-            calls.append((start, length))
-
-    table = EngramDiskTable.__new__(EngramDiskTable)
-    table._mappings = [Recorder()]
-    table._row_layout = [(base, row_bytes)]
-    page = mmap.PAGESIZE
-    per_page = page // row_bytes
-    wanted = torch.tensor([0, 1, per_page, 10 * per_page + 3, 200 * per_page - 1])
-    table._read_ahead(wanted)
-    covered = {
-        p
-        for start, length in calls
-        for p in range(start // page, (start + length) // page)
-    }
-    needed = {
-        p
-        for row in wanted.tolist()
-        for p in range(
-            (base + row * row_bytes) // page,
-            (base + row * row_bytes + row_bytes - 1) // page + 1,
-        )
-    }
-    assert all(start % page == 0 and length % page == 0 for start, length in calls)
-    assert needed <= covered
-    # Rows 0, 1 and per_page share one run; the two far rows get their own.
-    assert len(calls) == 3
-    # The real mapping accepts every hint.
-    for start, length in calls:
-        mapping.madvise(mmap.MADV_WILLNEED, start, length)
-
-
 def test_engram_disk_offload_parallel_select_matches_serial(tmp_path):
     """Large lookups copy their rows on several threads; the host buffers
     must hold exactly what one serial copy would."""
@@ -1218,12 +1168,12 @@ def test_engram_disk_offload_parallel_select_matches_serial(tmp_path):
     (tmp_path / "w.bin").write_bytes(bytes(123) + weight.numpy().tobytes())
     (tmp_path / "s.bin").write_bytes(bytes(77) + scales.numpy().tobytes())
     table = EngramDiskTable.__new__(EngramDiskTable)
-    _, table.weight, _ = _map_rows(tmp_path / "w.bin", 123, dim, num_rows)
-    _, table.scales, _ = _map_rows(tmp_path / "s.bin", 77, scale_dim, num_rows)
+    _, table.weight = _map_rows(tmp_path / "w.bin", 123, dim, num_rows)
+    _, table.scales = _map_rows(tmp_path / "s.bin", 77, scale_dim, num_rows)
     rows = torch.randperm(num_rows)[:9001].sort().values
     table._host_weight = torch.zeros(rows.numel(), dim, dtype=torch.uint8)
     table._host_scales = torch.zeros(rows.numel(), scale_dim, dtype=torch.uint8)
-    assert rows.numel() > EngramDiskTable.READ_AHEAD_MAX_ROWS
+    assert rows.numel() > EngramDiskTable.PARALLEL_READ_MIN_ROWS
     table._parallel_select(rows)
     assert torch.equal(table._host_weight, weight[rows])
     assert torch.equal(table._host_scales, scales[rows])
