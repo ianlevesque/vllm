@@ -12,6 +12,12 @@ from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.models.deepseek_v41.common.engram import (
+    Engram,
+    NgramHashState,
+    gather_engram_hashes,
+)
+from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -20,6 +26,7 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
@@ -249,6 +256,32 @@ class DeepseekV41ModelState(DefaultModelState):
                 (max_local_reqs, depth), -1, dtype=torch.int32, device=device
             )
 
+        # Disk-offloaded Engram tables: their rows are read on the host, which
+        # no captured graph can replay, so every step stages them here, right
+        # before the forward (see `_stage_engram_disk_rows`). The forward then
+        # only reads the staged rows and runs under any CUDA graph mode.
+        self._engram_hash: NgramHashState | None = None
+        self._engram_swa_prefix: str | None = None
+        self._engram_dp_shared_memory = False
+        self._engram_query_start_loc: torch.Tensor | None = None
+        self._disk_engrams = [
+            module
+            for module in model.modules()
+            if isinstance(module, Engram) and module.embed_tokens.disk_table is not None
+        ]
+        if self._disk_engrams:
+            owner = next(
+                module
+                for module in model.modules()
+                if isinstance(getattr(module, "engram_hash", None), NgramHashState)
+            )
+            self._engram_hash = owner.engram_hash
+            self._engram_swa_prefix = owner.engram_swa_prefix
+            self._engram_dp_shared_memory = bool(owner.engram_dp_shared_memory)
+            assert self.lookback_token_ids is not None
+            for engram in self._disk_engrams:
+                engram.disk_prestaged = True
+
         # Per request state index; batches gather from it (see prepare_attn).
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
         self._replay_start = torch.zeros(
@@ -346,7 +379,46 @@ class DeepseekV41ModelState(DefaultModelState):
             return model_inputs
         self._fill_lookback(input_batch, req_states)
         model_inputs["lookback_token_ids"] = self.lookback_token_ids
+        if self._disk_engrams:
+            self._stage_engram_disk_rows(input_batch)
         return model_inputs
+
+    def _stage_engram_disk_rows(self, input_batch: InputBatch) -> None:
+        """Read this step's disk-offloaded Engram rows into their staging.
+
+        Hashes the batch exactly as the forward does and reads each layer's
+        rows through the page cache. The read needs the hash ids on the host,
+        so it waits for the previous step on the device; it is the last thing
+        before the forward, which keeps that wait off the rest of the step's
+        host work.
+        """
+        hash_state = self._engram_hash
+        query_start_loc = self._engram_query_start_loc
+        assert hash_state is not None and self.lookback_token_ids is not None
+        # Profile runs (KV cache unbound) hash nothing; their forward looks up
+        # dead rows and only reads the staging.
+        if query_start_loc is None or not hash_state.ensure_cache():
+            return
+        # The forward's own inputs, padding rows included, so the staged rows
+        # are those of the hash ids it computes.
+        input_ids = input_batch.input_ids
+        if input_ids.shape[0] == 0:
+            return
+        hashes = hash_state(
+            input_ids,
+            input_batch.positions,
+            query_start_loc,
+            image_sentinel_mask(input_ids),
+            self.lookback_token_ids,
+            image_sentinel_mask(self.lookback_token_ids),
+        )
+        hashes = gather_engram_hashes(
+            hashes, dp_shared_memory=self._engram_dp_shared_memory
+        )
+        # The host read waits for the hash ids, hence for the previous step.
+        with gpu_sync_allowed():
+            for engram in self._disk_engrams:
+                engram.stage_disk_rows(hashes[:, engram.layer_hash_index])
 
     def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
         """Gather the batch's lookback windows into `lookback_token_ids`."""
@@ -458,6 +530,17 @@ class DeepseekV41ModelState(DefaultModelState):
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
+        if self._disk_engrams:
+            # The forward hashes n-grams against the sliding-window metadata's
+            # query offsets; the staged rows must come from the same ones.
+            swa_metadata = (
+                attn_metadata.get(self._engram_swa_prefix)
+                if isinstance(attn_metadata, dict)
+                else None
+            )
+            self._engram_query_start_loc = getattr(
+                swa_metadata, "query_start_loc", None
+            )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(

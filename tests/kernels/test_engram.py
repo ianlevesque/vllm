@@ -962,26 +962,44 @@ def test_engram_disk_offload_reconstructs_checkpoint(
             module.staged_rows = torch.empty_like(out)
             module.prepare_embeddings(hashes)
             assert torch.equal(module.staged_rows, out)
+            # Staged by the model runner before the forward: the forward's
+            # own call then reads nothing and leaves the staging alone.
+            module.staged_rows.zero_()
+            module.disk_prestaged = True
+            module.prepare_embeddings(hashes)
+            assert torch.count_nonzero(module.staged_rows) == 0
+            module.stage_disk_rows(hashes)
+            assert torch.equal(module.staged_rows, out)
     gathered = torch.cat(shards, dim=1)
     assert torch.equal(gathered[:, : len(head_sizes)], expected)
     assert torch.count_nonzero(gathered[:, len(head_sizes) :]) == 0
 
 
 @pytest.mark.parametrize(
-    "mode,breakable,ok",
+    "mode,breakable,cuda,ok",
     [
-        ("NONE", False, True),
-        ("PIECEWISE", True, True),
-        ("PIECEWISE", False, False),
-        ("FULL", True, False),
-        ("FULL_AND_PIECEWISE", True, False),
-        ("FULL_AND_PIECEWISE", False, False),
+        ("NONE", False, False, True),
+        ("PIECEWISE", True, False, True),
+        ("PIECEWISE", False, False, False),
+        ("FULL", True, False, False),
+        ("FULL_AND_PIECEWISE", True, False, False),
+        ("FULL_AND_PIECEWISE", False, False, False),
+        # On CUDA the model runner stages the rows before the forward.
+        ("PIECEWISE", False, True, True),
+        ("FULL", False, True, True),
+        ("FULL_DECODE_ONLY", False, True, True),
+        ("FULL_AND_PIECEWISE", True, True, True),
     ],
 )
-def test_engram_disk_offload_graph_modes(mode, breakable, ok, monkeypatch):
-    """The disk lookup is an eager break: only eager and breakable PIECEWISE
-    graphs can replay it, so every other mode fails at model construction."""
+def test_engram_disk_offload_graph_modes(mode, breakable, cuda, ok, monkeypatch):
+    """Without a runner that stages the rows before the forward, the disk
+    lookup is an eager break: only eager and breakable PIECEWISE graphs can
+    replay it, so every other mode fails at model construction."""
     from vllm.config import CUDAGraphMode
+
+    monkeypatch.setattr(
+        engram_ops, "current_platform", SimpleNamespace(is_cuda=lambda: cuda)
+    )
 
     config = SimpleNamespace(
         engram_config=SimpleNamespace(
@@ -1078,6 +1096,114 @@ def test_engram_disk_offload_breakable_graph_replay(tmp_path, monkeypatch):
         graph.replay()
         expected = _reference_lookup(weight.cuda(), scales.cuda(), hashes, 0, num_rows)
         assert torch.equal(consumed, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_engram_disk_offload_prestaged_full_graph_replay(tmp_path, monkeypatch):
+    """Rows staged before the forward are what a plain (FULL) CUDA graph
+    replays; without that staging the host read refuses to be captured."""
+    head_sizes = (17, 19, 23, 29)
+    num_rows, dim, layer_id, tokens = sum(head_sizes), 64, 3, 8
+    torch.manual_seed(0)
+    weight = torch.randn(num_rows, dim).to(torch.float8_e4m3fn)
+    scales = torch.randint(120, 134, (num_rows, dim // 32), dtype=torch.uint8)
+    _write_engram_checkpoint(tmp_path, layer_id, weight, scales, sharded=False)
+    monkeypatch.setattr(engram_ops, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(engram_ops, "get_tensor_model_parallel_rank", lambda: 0)
+    layer = ParallelEngramEmbedding(
+        num_rows,
+        dim,
+        head_sizes,
+        disk_offload=True,
+        layer_id=layer_id,
+        max_tokens=tokens,
+    )
+    layer.map_checkpoint(tmp_path)
+    module = Engram.__new__(Engram)
+    torch.nn.Module.__init__(module)
+    module.embed_tokens = layer
+    module.use_sequence_parallel = False
+    module.staged_rows = torch.empty(
+        tokens, len(head_sizes), dim, dtype=torch.bfloat16, device="cuda"
+    )
+    hashes = torch.empty(tokens, len(head_sizes), dtype=torch.int32, device="cuda")
+
+    def new_step():
+        start = 0
+        for head, size in enumerate(head_sizes):
+            hashes[:, head].random_(start, start + size)
+            start += size
+
+    new_step()
+    consumed = torch.empty_like(module.staged_rows)
+    torch.cuda.synchronize()
+    with (
+        pytest.raises(RuntimeError, match="cannot replay"),
+        torch.cuda.graph(torch.cuda.CUDAGraph()),
+    ):
+        module.prepare_embeddings(hashes)
+
+    module.disk_prestaged = True
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        module.prepare_embeddings(hashes)
+        consumed.copy_(module.staged_rows)
+    for _ in range(3):
+        new_step()
+        module.stage_disk_rows(hashes)
+        graph.replay()
+        expected = _reference_lookup(weight.cuda(), scales.cuda(), hashes, 0, num_rows)
+        assert torch.equal(consumed, expected)
+
+
+def test_engram_disk_offload_read_ahead_hints_each_page_run(tmp_path):
+    """Read-ahead hints cover exactly the pages of the requested rows, with
+    rows on the same or adjacent pages merged into one hint."""
+    import mmap
+
+    from vllm.models.deepseek_v41.common.engram import EngramDiskTable, _map_rows
+
+    row_bytes, num_rows, header = 256, 4096, 1000
+    path = tmp_path / "rows.bin"
+    path.write_bytes(bytes(header) + bytes(range(256)) * num_rows)
+    mapping, rows, base = _map_rows(path, header, row_bytes, num_rows)
+    assert base == header % mmap.ALLOCATIONGRANULARITY
+    assert torch.equal(rows[5], torch.arange(256, dtype=torch.uint8))
+
+    calls: list[tuple[int, int]] = []
+
+    class Recorder:
+        def madvise(self, option, start, length):
+            assert option == mmap.MADV_WILLNEED
+            calls.append((start, length))
+
+    table = EngramDiskTable.__new__(EngramDiskTable)
+    table._mappings = [Recorder()]
+    table._row_layout = [(base, row_bytes)]
+    page = mmap.PAGESIZE
+    per_page = page // row_bytes
+    wanted = torch.tensor([0, 1, per_page, 10 * per_page + 3, 200 * per_page - 1])
+    table._read_ahead(wanted)
+    covered = {
+        p
+        for start, length in calls
+        for p in range(start // page, (start + length) // page)
+    }
+    needed = {
+        p
+        for row in wanted.tolist()
+        for p in range(
+            (base + row * row_bytes) // page,
+            (base + row * row_bytes + row_bytes - 1) // page + 1,
+        )
+    }
+    assert all(start % page == 0 and length % page == 0 for start, length in calls)
+    assert needed <= covered
+    # Rows 0, 1 and per_page share one run; the two far rows get their own.
+    assert len(calls) == 3
+    # The real mapping accepts every hint.
+    for start, length in calls:
+        mapping.madvise(mmap.MADV_WILLNEED, start, length)
 
 
 @pytest.mark.skipif(

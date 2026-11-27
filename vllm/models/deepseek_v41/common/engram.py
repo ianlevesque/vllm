@@ -36,6 +36,7 @@ import numpy as np
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     eager_break_during_capture,
     is_breakable_cudagraph_enabled,
@@ -1070,11 +1071,12 @@ def _safetensors_entry(path: Path, name: str) -> tuple[int, list[int], str]:
 
 def _map_rows(
     path: Path, offset: int, row_bytes: int, num_rows: int
-) -> tuple[mmap.mmap, torch.Tensor]:
+) -> tuple[mmap.mmap, torch.Tensor, int]:
     """Map ``num_rows`` rows of ``row_bytes`` at ``offset`` as a uint8 tensor.
 
     Copy-on-write, so the tensor is writable for torch without ever being
-    written: every page stays a clean, reclaimable page-cache page.
+    written: every page stays a clean, reclaimable page-cache page. Also
+    returns the first row's byte offset in the mapping.
     """
     start = offset - offset % mmap.ALLOCATIONGRANULARITY
     length = offset - start + num_rows * row_bytes
@@ -1086,7 +1088,7 @@ def _map_rows(
     rows = torch.frombuffer(
         mapping, dtype=torch.uint8, count=num_rows * row_bytes, offset=offset - start
     )
-    return mapping, rows.view(num_rows, row_bytes)
+    return mapping, rows.view(num_rows, row_bytes), offset - start
 
 
 class EngramDiskTable:
@@ -1095,8 +1097,17 @@ class EngramDiskTable:
     The rows live in the OS page cache. Each lookup copies only the distinct
     rows it needs into persistent pinned and device buffers, and the stock
     lookup kernel then reads that compact table. The buffers have fixed
-    addresses, so a lookup is a valid eager segment of a breakable CUDA graph.
+    addresses, so a lookup is a valid eager segment of a breakable CUDA graph,
+    or runs before the forward so that any CUDA graph replays its rows.
     """
+
+    # Lookups of up to this many distinct rows queue all their page reads
+    # before touching any. The mapping is MADV_RANDOM, so otherwise every cold
+    # row is one synchronous page fault after another; a decode step's rows
+    # then cost one device round trip instead of one per row. Larger (prefill)
+    # lookups keep the plain fault path: one hint per row would cost more
+    # than it saves once most rows repeat.
+    READ_AHEAD_MAX_ROWS = 4096
 
     def __init__(
         self, dim: int, scale_dim: int, max_rows: int, device: torch.device
@@ -1107,6 +1118,8 @@ class EngramDiskTable:
         self.weight: torch.Tensor | None = None
         self.scales: torch.Tensor | None = None
         self._mappings: list[mmap.mmap] = []
+        # Per mapping: the first row's byte offset in it and the row width.
+        self._row_layout: list[tuple[int, int]] = []
         host = {"device": "cpu", "pin_memory": True}
         self._host_ids = torch.empty(max_rows, dtype=torch.int64, **host)
         self._host_compact = torch.empty(max_rows, dtype=torch.int64, **host)
@@ -1172,8 +1185,11 @@ class EngramDiskTable:
                 )
             if row_start + num_rows > shape[0]:
                 raise ValueError(f"Engram disk_offload: {key} has {shape[0]} rows")
-            mapping, rows = _map_rows(path, offset + row_start * width, width, num_rows)
+            mapping, rows, base = _map_rows(
+                path, offset + row_start * width, width, num_rows
+            )
             self._mappings.append(mapping)
+            self._row_layout.append((base, width))
             mapped.append(rows)
         self.weight, self.scales = mapped
         self.num_rows = num_rows
@@ -1199,6 +1215,8 @@ class EngramDiskTable:
         rows = rows[skip:]
         count = rows.numel()
         torch.sub(inverse, skip, out=self._host_compact[:n])
+        if 0 < count <= self.READ_AHEAD_MAX_ROWS:
+            self._read_ahead(rows)
         torch.index_select(self.weight, 0, rows, out=self._host_weight[:count])
         torch.index_select(self.scales, 0, rows, out=self._host_scales[:count])
         self.compact_ids[:n].copy_(self._host_compact[:n], non_blocking=True)
@@ -1207,6 +1225,25 @@ class EngramDiskTable:
         )
         self.compact_scales[:count].copy_(self._host_scales[:count], non_blocking=True)
         return count
+
+    def _read_ahead(self, rows: torch.Tensor) -> None:
+        """Queue the page-cache reads of sorted distinct ``rows`` in every plane.
+
+        MADV_WILLNEED starts the reads without waiting for them, so the copies
+        that follow find each page cached or already in flight.
+        """
+        if sys.platform != "linux":
+            return
+        page = mmap.PAGESIZE
+        for mapping, (base, width) in zip(self._mappings, self._row_layout):
+            start = base + rows * width
+            first = start // page
+            last = (start + width - 1) // page
+            # Merge rows on the same or adjacent pages into one hint.
+            run = torch.ones_like(first, dtype=torch.bool)
+            run[1:] = first[1:] > last[:-1] + 1
+            for lo, hi in zip(first[run].tolist(), last[run.roll(-1)].tolist()):
+                mapping.madvise(mmap.MADV_WILLNEED, lo * page, (hi - lo + 1) * page)
 
 
 class ParallelEngramEmbedding(nn.Module):
@@ -2039,6 +2076,9 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    # Set by a model runner that calls `stage_disk_rows` before every forward:
+    # the forward then only reads the staged rows, so any CUDA graph replays it.
+    disk_prestaged: bool = False
 
     def __init__(
         self,
@@ -2103,10 +2143,13 @@ class Engram(nn.Module):
         vllm_config = get_current_vllm_config()
         engram_config = vllm_config.engram_config
         assert engram_config is not None
-        # The disk lookup is an eager break; FULL graphs capture breaks too.
+        # On CUDA the model runner stages the disk rows before the forward
+        # (see `stage_disk_rows`), which every graph mode replays. Elsewhere
+        # the lookup is an eager break; FULL graphs capture breaks too.
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         if (
             engram_config.disk_offload
+            and not current_platform.is_cuda()
             and cudagraph_mode != CUDAGraphMode.NONE
             and (
                 not is_breakable_cudagraph_enabled()
@@ -2159,7 +2202,10 @@ class Engram(nn.Module):
         rows = self.staged_rows[: hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self.embed_tokens.disk_table is not None:
-            self._lookup_from_disk(hash_ids, rows)
+            if not self.disk_prestaged:
+                self._lookup_from_disk(hash_ids, rows)
+            elif envs.VLLM_ENGRAM_VERIFY_PRESTAGE:
+                self._verify_prestaged(hash_ids, rows)
         elif self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
         else:
@@ -2169,6 +2215,59 @@ class Engram(nn.Module):
     def _lookup_from_disk(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
         # Host reads cannot be captured; under breakable capture this replays
         # eagerly into the same staging rows.
+        if hash_ids.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Engram disk_offload reads table rows on the host, which a "
+                "captured CUDA graph cannot replay: stage them before the "
+                "forward (stage_disk_rows) or use a breakable PIECEWISE graph."
+            )
+        self.embed_tokens.lookup(hash_ids, rows)
+
+    def _verify_prestaged(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
+        """Debug check of the rows staged before the forward against a lookup
+        of the forward's own hash ids (eager steps only: a captured graph
+        cannot read the host)."""
+        if (hash_ids.is_cuda and torch.cuda.is_current_stream_capturing()) or (
+            is_forward_context_available()
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        ):
+            return
+        # Profile runs hash nothing (dead ids) and stage nothing.
+        if hash_ids.numel() == 0 or int(hash_ids.max()) < 0:
+            return
+        expected = torch.empty_like(rows)
+        self.embed_tokens.lookup(hash_ids, expected)
+        mismatched = (expected != rows).flatten(1).any(dim=1)
+        count = int(mismatched.sum())
+        self._verified_steps = getattr(self, "_verified_steps", 0) + 1
+        if count:
+            logger.error(
+                "Engram prestage MISMATCH at layer hash index %d: %d of %d token "
+                "rows differ from the forward's lookup (first tokens %s)",
+                self.layer_hash_index,
+                count,
+                rows.shape[0],
+                mismatched.nonzero().flatten()[:8].tolist(),
+            )
+        elif self._verified_steps in (1, 10, 100, 1000) or (
+            self._verified_steps % 10000 == 0
+        ):
+            logger.info(
+                "Engram prestage verified at layer hash index %d: %d eager steps, "
+                "last %d token rows identical",
+                self.layer_hash_index,
+                self._verified_steps,
+                rows.shape[0],
+            )
+
+    def stage_disk_rows(self, hash_ids: torch.Tensor) -> None:
+        """Read this step's rows from disk into the staging the forward reads.
+
+        Called by the model runner before the forward, outside any capture.
+        Blocks on the stream until `hash_ids` are computed.
+        """
+        rows = self.staged_rows[: hash_ids.shape[0]]
+        assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         self.embed_tokens.lookup(hash_ids, rows)
 
     @eager_break_during_capture
