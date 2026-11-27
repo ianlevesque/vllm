@@ -27,6 +27,7 @@ import sys
 import tempfile
 import weakref
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import timedelta
 from functools import cache
@@ -1061,6 +1062,15 @@ _ENGRAM_SCALE_KEYS = (
 _SAFETENSORS_ITEMSIZE = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1}
 
 
+@cache
+def _disk_read_pool() -> ThreadPoolExecutor:
+    """Threads that fault disk-offloaded Engram rows in concurrently."""
+    return ThreadPoolExecutor(
+        max_workers=EngramDiskTable.PARALLEL_READ_THREADS,
+        thread_name_prefix="engram-disk",
+    )
+
+
 def _safetensors_entry(path: Path, name: str) -> tuple[int, list[int], str]:
     """Absolute data offset, shape and dtype of ``name`` in a safetensors file."""
     with path.open("rb") as f:
@@ -1104,10 +1114,12 @@ class EngramDiskTable:
     # Lookups of up to this many distinct rows queue all their page reads
     # before touching any. The mapping is MADV_RANDOM, so otherwise every cold
     # row is one synchronous page fault after another; a decode step's rows
-    # then cost one device round trip instead of one per row. Larger (prefill)
-    # lookups keep the plain fault path: one hint per row would cost more
-    # than it saves once most rows repeat.
+    # then cost one device round trip instead of one per row.
     READ_AHEAD_MAX_ROWS = 4096
+    # Larger (prefill) lookups split their copies over this many threads
+    # instead: one hint per row would cost more than it saves once most rows
+    # are cached, while the copies fault cold rows in concurrently for free.
+    PARALLEL_READ_THREADS = 16
 
     def __init__(
         self, dim: int, scale_dim: int, max_rows: int, device: torch.device
@@ -1188,6 +1200,10 @@ class EngramDiskTable:
             mapping, rows, base = _map_rows(
                 path, offset + row_start * width, width, num_rows
             )
+            if width == self.scale_dim and sys.platform == "linux":
+                # The scales are 1/32 of the table: read them into the page
+                # cache now, so that a cold row costs one read instead of two.
+                mapping.madvise(mmap.MADV_WILLNEED)
             self._mappings.append(mapping)
             self._row_layout.append((base, width))
             mapped.append(rows)
@@ -1215,16 +1231,41 @@ class EngramDiskTable:
         rows = rows[skip:]
         count = rows.numel()
         torch.sub(inverse, skip, out=self._host_compact[:n])
-        if 0 < count <= self.READ_AHEAD_MAX_ROWS:
-            self._read_ahead(rows)
-        torch.index_select(self.weight, 0, rows, out=self._host_weight[:count])
-        torch.index_select(self.scales, 0, rows, out=self._host_scales[:count])
+        if count <= self.READ_AHEAD_MAX_ROWS:
+            if count:
+                self._read_ahead(rows)
+            torch.index_select(self.weight, 0, rows, out=self._host_weight[:count])
+            torch.index_select(self.scales, 0, rows, out=self._host_scales[:count])
+        else:
+            self._parallel_select(rows)
         self.compact_ids[:n].copy_(self._host_compact[:n], non_blocking=True)
         self.compact_weight[:count].view(torch.uint8).copy_(
             self._host_weight[:count], non_blocking=True
         )
         self.compact_scales[:count].copy_(self._host_scales[:count], non_blocking=True)
         return count
+
+    def _parallel_select(self, rows: torch.Tensor) -> None:
+        """Copy sorted distinct ``rows`` into the host buffers on several
+        threads, so their page faults overlap."""
+        assert self.weight is not None and self.scales is not None
+        count = rows.numel()
+        step = -(-count // self.PARALLEL_READ_THREADS)
+
+        def copy(lo: int) -> None:
+            hi = min(lo + step, count)
+            # The buffers may be inference tensors; the pool's threads start
+            # outside inference mode.
+            with torch.inference_mode():
+                torch.index_select(
+                    self.weight, 0, rows[lo:hi], out=self._host_weight[lo:hi]
+                )
+                torch.index_select(
+                    self.scales, 0, rows[lo:hi], out=self._host_scales[lo:hi]
+                )
+
+        # Consume the iterator: it re-raises a worker's exception.
+        list(_disk_read_pool().map(copy, range(0, count, step)))
 
     def _read_ahead(self, rows: torch.Tensor) -> None:
         """Queue the page-cache reads of sorted distinct ``rows`` in every plane.

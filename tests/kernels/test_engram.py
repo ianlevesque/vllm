@@ -1206,6 +1206,29 @@ def test_engram_disk_offload_read_ahead_hints_each_page_run(tmp_path):
         mapping.madvise(mmap.MADV_WILLNEED, start, length)
 
 
+def test_engram_disk_offload_parallel_select_matches_serial(tmp_path):
+    """Large lookups copy their rows on several threads; the host buffers
+    must hold exactly what one serial copy would."""
+    from vllm.models.deepseek_v41.common.engram import EngramDiskTable, _map_rows
+
+    num_rows, dim, scale_dim = 20000, 64, 2
+    torch.manual_seed(0)
+    weight = torch.randint(0, 256, (num_rows, dim), dtype=torch.uint8)
+    scales = torch.randint(0, 256, (num_rows, scale_dim), dtype=torch.uint8)
+    (tmp_path / "w.bin").write_bytes(bytes(123) + weight.numpy().tobytes())
+    (tmp_path / "s.bin").write_bytes(bytes(77) + scales.numpy().tobytes())
+    table = EngramDiskTable.__new__(EngramDiskTable)
+    _, table.weight, _ = _map_rows(tmp_path / "w.bin", 123, dim, num_rows)
+    _, table.scales, _ = _map_rows(tmp_path / "s.bin", 77, scale_dim, num_rows)
+    rows = torch.randperm(num_rows)[:9001].sort().values
+    table._host_weight = torch.zeros(rows.numel(), dim, dtype=torch.uint8)
+    table._host_scales = torch.zeros(rows.numel(), scale_dim, dtype=torch.uint8)
+    assert rows.numel() > EngramDiskTable.READ_AHEAD_MAX_ROWS
+    table._parallel_select(rows)
+    assert torch.equal(table._host_weight, weight[rows])
+    assert torch.equal(table._host_scales, scales[rows])
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
 )
