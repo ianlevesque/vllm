@@ -34,6 +34,22 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 
 logger = init_logger(__name__)
 
+_TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
+
+
+def _new_cudagraph(*, keep_graph: bool = False) -> torch.cuda.CUDAGraph:
+    if torch.cuda.CUDAGraph is _TORCH_CUDA_GRAPH:
+        try:
+            from spark_ds41.runner.cudagraph import PriorityCUDAGraph
+
+            return PriorityCUDAGraph(keep_graph=keep_graph)
+        except Exception:
+            pass
+    try:
+        return torch.cuda.CUDAGraph(keep_graph=keep_graph)
+    except TypeError:
+        return torch.cuda.CUDAGraph()
+
 CaptureAxisKeys: TypeAlias = tuple[Hashable, ...]
 
 BudgetGraphMapKey: TypeAlias = int | tuple[int, CaptureAxisKeys]
@@ -466,7 +482,7 @@ class EncoderCudaGraphManager:
                 self._shared_output_buffers[share_key] = shared_out
             output_buffer = shared_out[: output.shape[0]]
 
-        graph = torch.cuda.CUDAGraph()
+        graph = _new_cudagraph(keep_graph=False)
         with (
             torch.inference_mode(),
             torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),

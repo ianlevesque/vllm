@@ -237,6 +237,12 @@ class StagedWriteTensor:
                 self._staged_write_chunks.append(contents)
                 self._staged_write_contents = array.array(self._typecode)
             self._staged_write_chunks.append(x)
+        elif hasattr(x, "__array__"):
+            arr = np.asarray(x).reshape(-1)
+            if contents:
+                self._staged_write_chunks.append(contents)
+                self._staged_write_contents = array.array(self._typecode)
+            self._staged_write_chunks.append(arr)
         else:
             contents.extend(x)
         self._staged_write_len += n
@@ -268,19 +274,41 @@ class StagedWriteTensor:
         )
 
         # Write diffs to the GPU buffer
-        _apply_write_kernel[(n, _num_write_chunks(self._staged_write_max_len))](
-            self.gpu,
-            self.gpu.stride(0),
-            indices_uva,
-            starts_uva,
-            write_contents,
-            cu_lens_uva,
-            None,
-            BLOCK_SIZE=_WRITE_BLOCK_SIZE,
-            MULTI_GROUP=False,
-        )
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        if self.device.type == "cuda" and use_tilelang_runner_kernels():
+            from spark_ds41.sampling import tilelang_inputs
+            tilelang_inputs.apply_staged_writes(
+                self.gpu.view(-1),
+                self.gpu.stride(0),
+                indices_uva,
+                starts_uva,
+                write_contents,
+                cu_lens_uva,
+                self._staged_write_cu_lens,
+            )
+        else:
+            _apply_write_kernel[(n, _num_write_chunks(self._staged_write_max_len))](
+                self.gpu,
+                self.gpu.stride(0),
+                indices_uva,
+                starts_uva,
+                write_contents,
+                cu_lens_uva,
+                None,
+                BLOCK_SIZE=_WRITE_BLOCK_SIZE,
+                MULTI_GROUP=False,
+            )
         # Clear the staged writes
         self.clear_staged_writes()
+
+    def register_warmup(self) -> None:
+        from spark_ds41.sampling import tilelang_inputs
+
+        dtype = self.dtype
+        tilelang_inputs.declare(
+            lambda: tilelang_inputs.staged_write_calls(dtypes=(dtype,), fused=False)
+        )
 
     def clear_staged_writes(self) -> None:
         self._staged_write_indices.clear()
@@ -299,6 +327,14 @@ class StagedWriteTensor:
 
 
 class FusedStagedWriter:
+    @staticmethod
+    def register_warmup() -> None:
+        from spark_ds41.sampling import tilelang_inputs
+
+        tilelang_inputs.declare(
+            lambda: tilelang_inputs.staged_write_calls(dtypes=(), fused=True)
+        )
+
     """Applies the staged writes of several `StagedWriteTensor`s at once."""
 
     def __init__(
@@ -351,17 +387,36 @@ class FusedStagedWriter:
         cu_lens_uva = self.cu_lens.copy_to_uva(cu_lens)
         contents_uva = self.contents.copy_chunks_to_uva(contents, content_base)
 
-        _apply_write_kernel[(len(group_ids), _num_write_chunks(max_len))](
-            output_ptrs,
-            output_strides,
-            indices_uva,
-            starts_uva,
-            contents_uva,
-            cu_lens_uva,
-            group_ids_uva,
-            BLOCK_SIZE=_WRITE_BLOCK_SIZE,
-            MULTI_GROUP=True,
-        )
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        if (
+            self.device.type == "cuda"
+            and contents_uva.dtype == torch.int32
+            and use_tilelang_runner_kernels()
+        ):
+            from spark_ds41.sampling import tilelang_inputs
+            tilelang_inputs.apply_fused_staged_writes(
+                output_ptrs.view(torch.int64),
+                output_strides,
+                indices_uva,
+                starts_uva,
+                contents_uva,
+                cu_lens_uva,
+                group_ids_uva,
+                cu_lens,
+            )
+        else:
+            _apply_write_kernel[(len(group_ids), _num_write_chunks(max_len))](
+                output_ptrs,
+                output_strides,
+                indices_uva,
+                starts_uva,
+                contents_uva,
+                cu_lens_uva,
+                group_ids_uva,
+                BLOCK_SIZE=_WRITE_BLOCK_SIZE,
+                MULTI_GROUP=True,
+            )
         for t in tensors:
             t.clear_staged_writes()
 

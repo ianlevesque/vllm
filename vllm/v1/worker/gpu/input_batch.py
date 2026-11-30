@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -35,6 +35,18 @@ class InputBuffers:
         self.seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         # DCP: per-request local seq_lens buffer
         self.dcp_local_seq_lens = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.logits_indices = torch.zeros(
+            max_num_tokens, dtype=torch.int64, device=device
+        )
+        self.expanded_idx_mapping = torch.zeros(
+            max_num_tokens, dtype=torch.int64, device=device
+        )
+        self.expanded_local_pos = torch.zeros(
+            max_num_tokens, dtype=torch.int32, device=device
+        )
+        self.zero_local_pos = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
 
@@ -130,6 +142,53 @@ class InputBatch:
     # [num_reqs] admitted draft counts in flight to the host. Set only under
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
+    _deferred_expand_max_len: int | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _logits_rows_contiguous: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _logits_rows: tuple[torch.Tensor, torch.Tensor] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def logits_rows(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select input_ids and positions at ``self.logits_indices``, slicing
+        directly without a gather kernel when ``self._logits_rows_contiguous``."""
+        if self._logits_rows is None:
+            if self._logits_rows_contiguous:
+                n = self.logits_indices.shape[0]
+                self._logits_rows = (self.input_ids[:n], self.positions[:n])
+            else:
+                from spark_ds41.sampling import tilelang_inputs
+
+                self._logits_rows = tilelang_inputs.logits_rows(
+                    self.input_ids, self.positions, self.logits_indices
+                )
+        return self._logits_rows
+
+    def ensure_expanded_idx_mapping(
+        self, input_buffers: InputBuffers | None = None
+    ) -> None:
+        if self._deferred_expand_max_len is None:
+            return
+        max_expand_len = self._deferred_expand_max_len
+        self._deferred_expand_max_len = None
+        out = (
+            (
+                input_buffers.expanded_idx_mapping,
+                input_buffers.expanded_local_pos,
+            )
+            if input_buffers is not None
+            else None
+        )
+        self.expanded_idx_mapping, self.expanded_local_pos = expand_idx_mapping(
+            self.idx_mapping,
+            self.logits_indices.shape[0],
+            self.cu_num_logits,
+            max_expand_len,
+            out=out,
+        )
 
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
@@ -144,10 +203,15 @@ class InputBatch:
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        num_reqs_after_padding: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
+        padded_reqs = (
+            num_reqs
+            if num_reqs_after_padding is None
+            else max(num_reqs, num_reqs_after_padding)
+        )
         device = input_buffers.device
-        num_reqs_after_padding = num_reqs
         num_tokens_after_padding = num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
@@ -177,22 +241,21 @@ class InputBatch:
         input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
         # Pad for full CUDA graph mode.
         input_buffers.seq_lens[num_reqs:] = 0
-        seq_lens = input_buffers.seq_lens[:num_reqs_after_padding]
+        seq_lens = input_buffers.seq_lens[:padded_reqs]
 
-        query_start_loc_np = np.full(
-            num_reqs_after_padding + 1, num_tokens, dtype=np.int32
-        )
+        query_start_loc_np = np.empty(padded_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1 : num_reqs + 1])
+        query_start_loc_np[num_reqs + 1 :] = num_tokens
         input_buffers.query_start_loc[:1] = 0
         torch.cumsum(
-            seq_lens[:num_reqs],
+            input_buffers.seq_lens[:num_reqs],
             dim=0,
             out=input_buffers.query_start_loc[1 : num_reqs + 1],
         )
         # Pad for full CUDA graph mode.
         input_buffers.query_start_loc[num_reqs + 1 :] = num_tokens
-        query_start_loc = input_buffers.query_start_loc[: num_reqs_after_padding + 1]
+        query_start_loc = input_buffers.query_start_loc[: padded_reqs + 1]
 
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
@@ -200,18 +263,19 @@ class InputBatch:
         input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
-        logits_indices = query_start_loc[1 : num_reqs + 1] - 1
+        # int64, as a real step's: the dummy runs the kernels serving runs.
+        logits_indices = (input_buffers.query_start_loc[1 : num_reqs + 1] - 1).long()
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
         # Copy so set_dummy_context can add context in place without touching
         # num_scheduled_tokens.
-        seq_lens_cpu_upper_bound = torch.from_numpy(
-            np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
-        )
+        seq_lens_cpu_upper_bound_np = np.zeros(padded_reqs, dtype=np.int32)
+        seq_lens_cpu_upper_bound_np[:num_reqs] = num_scheduled_tokens
+        seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
-            num_reqs_after_padding=num_reqs_after_padding,
+            num_reqs_after_padding=padded_reqs,
             idx_mapping=idx_mapping,
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
@@ -249,9 +313,11 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks_per_group: Sequence[int],
-    max_model_len: int,
+    num_kv_blocks_per_group: Sequence[int] | int | None = None,
+    max_model_len: int = 0,
     input_block_tables: Sequence[torch.Tensor] | None = None,
+    *,
+    num_kv_blocks: Sequence[int] | int | None = None,
 ) -> None:
     """Give each dummy request context_len of context, for profiling step cost
     and for DCP FULL cudagraph capture."""
@@ -270,8 +336,8 @@ def set_dummy_context(
     # already-computed tokens.
     input_batch.seq_lens[:num_reqs] += context_len
     input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
-    input_batch.num_computed_tokens_np.fill(context_len)
-    input_batch.num_computed_prefill_tokens_np.fill(context_len)
+    input_batch.num_computed_tokens_np[:num_reqs].fill(context_len)
+    input_batch.num_computed_prefill_tokens_np[:num_reqs].fill(context_len)
     local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
         input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
     )
@@ -279,22 +345,54 @@ def set_dummy_context(
         torch.from_numpy(local_pos + context_len)
     )
 
-    seq_len = context_len + query_len
-    for block_table, block_size, num_kv_blocks in zip(
-        input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group
+    blocks_arg = (
+        num_kv_blocks if num_kv_blocks is not None else num_kv_blocks_per_group
+    )
+    assert blocks_arg is not None
+    assign_dummy_blocks(
+        block_tables,
+        input_block_tables,
+        num_reqs,
+        context_len + query_len,
+        blocks_arg,
+    )
+
+
+def assign_dummy_blocks(
+    block_tables: "BlockTables",
+    input_block_tables: Sequence[torch.Tensor],
+    num_reqs: int,
+    seq_len: int,
+    num_kv_blocks: Sequence[int] | int,
+) -> None:
+    """Point each dummy request's block-table rows at blocks of its own.
+
+    Every KV cache group sharing a pool takes its own slice after block 0 (the
+    reserved null block), and each request of a group takes its own blocks
+    within that slice, wrapping inside the group's addressable pool size when
+    it runs out.
+    """
+    per_group = (
+        [num_kv_blocks] * len(input_block_tables)
+        if isinstance(num_kv_blocks, int)
+        else list(num_kv_blocks)
+    )
+    num_groups = max(len(input_block_tables), 1)
+    for group, (block_table, block_size, group_kv_blocks) in enumerate(
+        zip(input_block_tables, block_tables.block_sizes, per_group)
     ):
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
-        # Spans are disjoint until the pool runs out, then they wrap and share
-        # blocks: profiling only needs the reads to be realistic, not distinct.
-        block_ids = (
-            torch.arange(
-                num_reqs * num_blocks,
-                dtype=block_table.dtype,
-                device=block_table.device,
-            )
-            % num_kv_blocks
+        usable = group_kv_blocks - 1
+        if usable < 1:
+            block_table[:num_reqs, :num_blocks].zero_()
+            continue
+        share = max(usable // num_groups, 1)
+        device = block_table.device
+        offsets = torch.arange(num_reqs * num_blocks, dtype=torch.int64, device=device)
+        kv_ids = (group * share + offsets % share) % usable + 1
+        block_table[:num_reqs, :num_blocks] = kv_ids.to(block_table.dtype).view(
+            num_reqs, num_blocks
         )
-        block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 
 
 @triton.jit
@@ -347,6 +445,9 @@ def _prepare_prefill_inputs_kernel(
     )
 
 
+from spark_ds41.sampling.tilelang_inputs import DeadRows
+
+
 def prepare_prefill_inputs(
     input_ids: torch.Tensor,
     next_prefill_tokens: torch.Tensor,
@@ -356,6 +457,20 @@ def prepare_prefill_inputs(
     prefill_len: torch.Tensor,
     num_computed_tokens: torch.Tensor,
 ) -> None:
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if input_ids.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.prepare_prefill_inputs(
+            input_ids,
+            next_prefill_tokens,
+            idx_mapping,
+            query_start_loc,
+            all_token_ids,
+            prefill_len,
+            num_computed_tokens,
+        )
+        return
     num_reqs = idx_mapping.shape[0]
     num_lookahead = next_prefill_tokens.shape[0]
     _prepare_prefill_inputs_kernel[(num_reqs,)](
@@ -418,6 +533,18 @@ def prepare_pos_seq_lens(
     pos: torch.Tensor,
     seq_lens: torch.Tensor,
 ) -> None:
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if pos.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.prepare_pos_seq_lens(
+            idx_mapping,
+            query_start_loc,
+            num_computed_tokens,
+            pos,
+            seq_lens,
+        )
+        return
     num_reqs = idx_mapping.shape[0]
     # NOTE(woosuk): We do +1 because the last thread block is used
     # to pad unused seq_lens as 0 for full CUDA graphs.
@@ -504,6 +631,8 @@ def combine_sampled_and_draft_tokens(
     cu_num_logits: torch.Tensor,
     num_logits: int,
     num_new_sampled_tokens: int = 1,  # excl accepted draft tokens, a.k.a bonus tokens
+    dead_rows: Any = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1), (
         f"num_new_sampled_tokens must be 0 or 1, got {num_new_sampled_tokens}"
@@ -512,7 +641,29 @@ def combine_sampled_and_draft_tokens(
     num_reqs = idx_mapping.shape[0]
     num_speculative_steps = draft_tokens.shape[-1]
 
-    logits_indices = torch.empty(num_logits, dtype=torch.int64, device=input_ids.device)
+    logits_indices = (
+        out[:num_logits]
+        if out is not None
+        else torch.empty(num_logits, dtype=torch.int64, device=input_ids.device)
+    )
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if input_ids.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.combine_sampled_and_draft_tokens(
+            input_ids,
+            idx_mapping,
+            last_sampled_tokens,
+            query_start_loc,
+            seq_lens,
+            prefill_len,
+            draft_tokens,
+            cu_num_logits,
+            logits_indices,
+            num_new_sampled_tokens,
+            dead_rows=dead_rows,
+        )
+        return logits_indices
     _combine_sampled_and_draft_tokens_kernel[(num_reqs,)](
         input_ids,
         idx_mapping,
@@ -564,12 +715,30 @@ def _get_num_sampled_and_rejected_kernel(
 
 
 def get_num_sampled_and_rejected(
-    num_sampled: torch.Tensor,
+    num_sampled: torch.Tensor | None,
     seq_lens: torch.Tensor,
     cu_num_logits: torch.Tensor,
     idx_mapping: torch.Tensor,
     prefill_len: torch.Tensor,
+    dead_row_cut: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    one = num_sampled is None
+    if one:
+        num_sampled = torch.empty_like(seq_lens)
+    if seq_lens.is_cuda:
+        from spark_ds41.sampling.tilelang_token_counts import count_tokens
+        num_rejected = torch.empty_like(num_sampled)
+        count_tokens(
+            num_sampled,
+            num_rejected,
+            seq_lens,
+            cu_num_logits,
+            idx_mapping,
+            prefill_len,
+            dead_row_cut,
+            one=one,
+        )
+        return num_sampled, num_rejected
     num_reqs = idx_mapping.shape[0]
     num_rejected = torch.empty_like(num_sampled)
     _get_num_sampled_and_rejected_kernel[(num_reqs,)](
@@ -679,13 +848,37 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    boundary_state: Any = None,
+    boundary_capture: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
+    if draft_tokens is not None and not isinstance(draft_tokens, torch.Tensor):
+        boundary_state = draft_tokens
+        boundary_capture = draft_tokens_out
+        draft_tokens = None
+        draft_tokens_out = None
     if draft_tokens is not None:
         # The kernel uses num_speculative_steps as the row stride of both.
         assert draft_tokens_out is not None
         assert draft_tokens.shape[1] == draft_tokens_out.shape[1]
         assert draft_tokens.is_contiguous() and draft_tokens_out.is_contiguous()
+    elif idx_mapping.is_cuda:
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.post_update(
+            idx_mapping,
+            num_computed_tokens,
+            last_sampled_tokens,
+            output_bin_counts,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc,
+            all_token_ids,
+            total_len,
+            boundary_state,
+            boundary_capture,
+        )
+        return
     _post_update_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,
@@ -731,6 +924,16 @@ def post_update_num_computed_tokens(
     # [num_reqs + 1]
     query_start_loc: torch.Tensor,
 ) -> None:
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if num_computed_tokens.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.post_update_num_computed_tokens(
+            idx_mapping,
+            num_computed_tokens,
+            query_start_loc,
+        )
+        return
     num_reqs = idx_mapping.shape[0]
     _post_update_num_computed_tokens_kernel[(num_reqs,)](
         idx_mapping,
@@ -764,12 +967,29 @@ def expand_idx_mapping(
     total_num_logits: int,
     cu_num_logits: torch.Tensor,
     max_expand_len: int,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_reqs = idx_mapping.shape[0]
-    expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
-    expanded_local_pos = torch.empty(
-        total_num_logits, dtype=torch.int32, device=idx_mapping.device
-    )
+    if out is not None:
+        expanded_idx_mapping = out[0][:total_num_logits]
+        expanded_local_pos = out[1][:total_num_logits]
+    else:
+        expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
+        expanded_local_pos = torch.empty(
+            total_num_logits, dtype=torch.int32, device=idx_mapping.device
+        )
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if idx_mapping.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.expand_idx_mapping(
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            cu_num_logits,
+            max_expand_len,
+        )
+        return expanded_idx_mapping, expanded_local_pos
     _expand_idx_mapping_kernel[(num_reqs,)](
         idx_mapping,
         expanded_idx_mapping,

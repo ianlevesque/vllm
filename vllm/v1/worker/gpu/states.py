@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
 
@@ -80,9 +81,25 @@ class RequestState:
             device=device,
         )
 
+        self._new_draft_rows: list[int] = []
+
         self.next_prefill_tokens = torch.zeros(
             num_prefill_lookahead, self.max_num_reqs, dtype=torch.int32, device=device
         )
+
+    def register_warmups(self) -> None:
+        """Register staged writes and new-request draft row resets."""
+        for tensor in (self.all_token_ids, self.total_len, self.num_computed_tokens):
+            if hasattr(tensor, "register_warmup"):
+                tensor.register_warmup()
+        if self.num_speculative_steps:
+            from spark_ds41.sampling import tilelang_inputs
+
+            tilelang_inputs.declare(
+                lambda: tilelang_inputs.fill_rows_calls(
+                    torch.int64, self.draft_tokens.dtype
+                )
+            )
 
     @property
     def num_reqs(self) -> int:
@@ -115,9 +132,22 @@ class RequestState:
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
 
         if self.num_speculative_steps > 0:
-            self.draft_tokens[req_idx].zero_()
+            from spark_ds41 import use_tilelang_runner_kernels
+
+            if self.device.type == "cuda" and use_tilelang_runner_kernels():
+                self._new_draft_rows.append(req_idx)
+            else:
+                self.draft_tokens[req_idx].zero_()
 
     def apply_staged_writes(self) -> None:
+        if self._new_draft_rows:
+            from spark_ds41.sampling import tilelang_inputs
+
+            rows = async_tensor_h2d(
+                self._new_draft_rows, dtype=torch.int64, device=self.device
+            )
+            tilelang_inputs.fill_rows(rows, self.draft_tokens, 0)
+            self._new_draft_rows.clear()
         self.prompt_len.copy_to_uva()
         self.prefill_len.copy_to_uva()
         self.total_len.apply_write()
