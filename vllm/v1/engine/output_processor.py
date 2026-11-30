@@ -236,6 +236,7 @@ class RequestState:
         # Per-sequence spec-decode accumulator; arrives once (on finish) via
         # EngineCoreOutput, then attached to this sequence's CompletionOutput.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+        self.sink_metrics: Any = None
 
         self.stats = (
             RequestStateStats(arrival_time=arrival_time) if collect_stats else None
@@ -561,6 +562,7 @@ class RequestState:
             finish_reason=str(finish_reason) if finished else None,
             stop_reason=stop_reason if finished else None,
             spec_decode_metrics=self.spec_decode_metrics if finished else None,
+            sink_metrics=getattr(self, "sink_metrics", None) if finished else None,
             weight_versions=self._weight_version_spans() if finished else None,
         )
 
@@ -829,6 +831,8 @@ class OutputProcessor:
 
             if engine_core_output.spec_decode_metrics is not None:
                 req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
+            if engine_core_output.sink_metrics is not None:
+                req_state.sink_metrics = engine_core_output.sink_metrics
 
             request_error = None
             if (

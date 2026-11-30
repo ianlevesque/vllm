@@ -20,6 +20,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import (
     PrefillStats,
+    RequestSinkMetrics,
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
@@ -330,6 +331,9 @@ class EngineCoreOutput(
     # Sent once, on the first output, when watermark_config is set. Appended last
     # for array_like compatibility.
     watermarking: bool | None = None
+
+    # Attention-sink events attached on final output when detector is on.
+    sink_metrics: RequestSinkMetrics | None = None
 
     @property
     def finished(self) -> bool:

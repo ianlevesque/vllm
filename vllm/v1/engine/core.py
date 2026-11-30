@@ -129,7 +129,21 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+def late_admission_enabled(vllm_config: VllmConfig, *, batch_queue: bool) -> bool:
+    if envs.VLLM_LATE_ADMISSION_LAYER < 0:
+        return False
+    if not batch_queue or vllm_config.parallel_config.pipeline_parallel_size > 1:
+        raise ValueError(
+            "VLLM_LATE_ADMISSION_LAYER needs async scheduling without pipeline "
+            "parallelism, where one step queues behind the one in flight"
+        )
+    return True
+
+
 class EngineCore:
+    late_admission: bool = False
+    _pp_admission: bool = False
+
     """Inner loop of vLLM's Engine."""
 
     def __init__(
@@ -237,6 +251,9 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
+        self.late_admission = late_admission_enabled(
+            vllm_config, batch_queue=self.batch_queue is not None
+        )
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -558,6 +575,79 @@ class EngineCore:
             )
         return metadata
 
+    @staticmethod
+    def _has_stripped_mm_data(f: Any) -> bool:
+        if f.data is None:
+            return True
+        return bool(f.data) and all(
+            elem.field.keep_on_cpu for elem in f.data.values()
+        )
+
+    def _verify_or_resolve_stripped_mm_features(self, request: Request) -> None:
+        stripped_indices = [
+            i
+            for i, f in enumerate(request.mm_features)
+            if self._has_stripped_mm_data(f)
+        ]
+        if not stripped_indices:
+            return
+
+        effective_computed_tokens = 0
+        if (
+            self.vllm_config.cache_config.enable_prefix_caching
+            and not request.skip_reading_prefix_cache
+        ):
+            computed = self.scheduler.kv_cache_manager.get_computed_blocks(request)
+            num_computed_tokens = computed[1]
+            ced_replay = max(
+                getattr(self.scheduler, "ced_Prompt_replay_tokens", 0),
+                getattr(self.scheduler, "prefix_replay_tokens", 0),
+            )
+            if ced_replay > 0 and num_computed_tokens > 0:
+                effective_computed_tokens = max(
+                    0, min(num_computed_tokens, request.num_prompt_tokens - ced_replay)
+                )
+            else:
+                effective_computed_tokens = num_computed_tokens
+
+        encoder_pin_indices: list[int] = []
+        resolved_data: list[tuple[int, Any]] = []
+        missing_hashes: list[str] = []
+
+        for i in stripped_indices:
+            f = request.mm_features[i]
+            if f.identifier in self.scheduler.encoder_cache_manager.cached:
+                encoder_pin_indices.append(i)
+                continue
+            if (
+                f.mm_position.offset + f.mm_position.length
+                <= effective_computed_tokens
+            ):
+                continue
+            found_data = None
+            for other_req in self.scheduler.requests.values():
+                for other_f in other_req.mm_features:
+                    if (
+                        other_f.identifier == f.identifier
+                        and not self._has_stripped_mm_data(other_f)
+                    ):
+                        found_data = other_f.data
+                        break
+                if found_data is not None:
+                    break
+            if found_data is not None:
+                resolved_data.append((i, found_data))
+                continue
+            missing_hashes.append(f.mm_hash or f.identifier)
+
+        if missing_hashes:
+            raise MultiModalCacheMissError(missing_hashes)
+
+        for i, data in resolved_data:
+            request.mm_features[i].data = data
+        for i in encoder_pin_indices:
+            self.scheduler.encoder_cache_manager.check_and_update_cache(request, i)
+
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
 
@@ -597,6 +687,12 @@ class EngineCore:
                 "Got ec_transfer_params, but no ECConnector found. "
                 "Disabling ECTransfer for this request."
             )
+
+        if (
+            getattr(self, "mm_receiver_cache", None) is None
+            and getattr(request, "mm_features", None)
+        ):
+            self._verify_or_resolve_stripped_mm_features(request)
 
         self.scheduler.add_request(request)
         if request.abort_immediately:
@@ -760,6 +856,9 @@ class EngineCore:
         and a request was added first."""
         return False
 
+    def _admit_arrivals(self) -> None:
+        """Late admission: take requests that arrived while the step in flight ran."""
+
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
         # so we update draft token ids in the worker process and don't
@@ -796,6 +895,16 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
+            if (
+                self.late_admission
+                and batch_queue
+                and not (
+                    hasattr(self.scheduler, "continues_prefill")
+                    and self.scheduler.continues_prefill(batch_queue[0][1])
+                )
+            ):
+                batch_queue[0][2].result()
+                self._admit_arrivals()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -880,25 +989,30 @@ class EngineCore:
         ):
             deferred_scheduler_output, exec_future = self.deferred_step
             self.deferred_step = None
-            # Update the deferred scheduler output before computing its grammar
-            # bitmask.
-            if deferred_scheduler_output.has_structured_output_spec_decode:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
-                if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output while
-                    # preserving the worker-provided draft slots.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
-            # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            self._sample_deferred_batch(deferred_scheduler_output, exec_future)
 
         return engine_core_outputs, model_executed
+
+    def _sample_deferred_batch(
+        self,
+        deferred_scheduler_output: SchedulerOutput,
+        exec_future: Future[Any],
+    ) -> None:
+        assert self.batch_queue is not None
+        if (
+            deferred_scheduler_output.has_structured_output_spec_decode
+            or self.check_for_draft_tokens
+        ):
+            draft_token_ids = self.model_executor.take_draft_token_ids()
+            if draft_token_ids is not None:
+                self.scheduler.update_draft_token_ids_in_output(
+                    draft_token_ids, deferred_scheduler_output
+                )
+        grammar_output = self.scheduler.get_grammar_bitmask(
+            deferred_scheduler_output
+        )
+        future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+        self.batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
@@ -1689,6 +1803,12 @@ class EngineCoreProc(EngineCore):
         signal_callback: SignalCallback | None = None
         clean_shutdown = False
         try:
+            from spark_ds41.worker.cpu_affinity import apply_role_cpu_affinity
+
+            apply_role_cpu_affinity("engine_core")
+        except Exception:
+            pass
+        try:
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
             if data_parallel:
@@ -1760,6 +1880,27 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
+            # EngineCoreProc is a freshly spawned, single-threaded, zero-CUDA
+            # process with torch and vllm already imported; forking local
+            # workers here avoids a second full cold Python/torch/vllm spawn.
+            if (
+                os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == "spawn"
+                and threading.active_count() == 1
+                and not parallel_config.numa_bind
+            ):
+                from vllm.utils.system_utils import (
+                    cuda_is_initialized,
+                    in_wsl,
+                    is_in_ray_actor,
+                )
+
+                if (
+                    not cuda_is_initialized()
+                    and not is_in_ray_actor()
+                    and not in_wsl()
+                ):
+                    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "fork"
+                    logger.info("EngineCore switched worker start method to fork")
             if data_parallel and vllm_config.model_config.is_moe:
                 # Set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
@@ -1907,6 +2048,10 @@ class EngineCoreProc(EngineCore):
             logger.debug("EngineCore loop active.")
 
         # Handle any more client requests.
+        self._admit_arrivals()
+
+    def _admit_arrivals(self) -> None:
+        """Handle every client request that has arrived, without blocking."""
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
@@ -2036,7 +2181,11 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
                 return
-            self.add_request(req, request_wave)
+            try:
+                self.add_request(req, request_wave)
+            except MultiModalCacheMissError as e:
+                self._handle_mm_cache_miss(req, e)
+                return
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:

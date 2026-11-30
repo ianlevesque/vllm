@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
 from threading import Thread
@@ -974,7 +974,12 @@ def _process_utility_output(
     output: UtilityOutput, utility_results: dict[int, AnyFuture]
 ):
     """Set the result from a utility method in the waiting future."""
-    future = utility_results.pop(output.call_id)
+    future = utility_results.pop(output.call_id, None)
+    if future is None:
+        # A failed or cancelled caller no longer owns this reply. It may
+        # already have reached the engine before the caller stopped waiting.
+        logger.debug("Ignoring late utility output for call %s", output.call_id)
+        return
     failure_message = output.failure_message
     try:
         if failure_message is not None:
@@ -982,7 +987,7 @@ def _process_utility_output(
         else:
             assert output.result is not None
             future.set_result(output.result.result)
-    except asyncio.InvalidStateError:
+    except (asyncio.InvalidStateError, InvalidStateError):
         # This can happen if the future is cancelled due to the
         # original calling task being cancelled.
         if failure_message is not None:
@@ -1092,9 +1097,14 @@ class SyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future: Future[Any] = Future()
         self.utility_results[call_id] = future
-        self._send_input(EngineCoreRequestType.UTILITY, (0, call_id, method, args))
-
-        return future.result()
+        try:
+            self._send_input(EngineCoreRequestType.UTILITY, (0, call_id, method, args))
+            return future.result()
+        finally:
+            self.utility_results.pop(call_id, None)
+            future.cancel()
+            if not future.cancelled():
+                future.exception()
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.call_utility("get_supported_tasks")
@@ -1367,13 +1377,21 @@ class AsyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
-        message = (
-            EngineCoreRequestType.UTILITY.value,
-            *self.encoder.encode((self.client_index, call_id, method, args)),
-        )
-        await self._send_input_message(message, engine)
-        self._ensure_output_queue_task()
-        return await future
+        try:
+            message = (
+                EngineCoreRequestType.UTILITY.value,
+                *self.encoder.encode((self.client_index, call_id, method, args)),
+            )
+            await self._send_input_message(message, engine)
+            self._ensure_output_queue_task()
+            return await future
+        finally:
+            self.utility_results.pop(call_id, None)
+            future.cancel()
+            if not future.cancelled():
+                # A reply may arrive while the send is still awaiting. Retrieve
+                # its error even when the caller exits with a different failure.
+                future.exception()
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")

@@ -19,7 +19,9 @@ class AsyncScheduler(Scheduler):
         super()._update_after_schedule(scheduler_output)
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
-        spec_token_placeholders = [-1] * scheduler_output.num_spec_tokens_to_schedule
+        spec_token_placeholders = [-1] * (
+            scheduler_output.num_spec_tokens_to_schedule + self.sink_rejection
+        )
         pending_structured_output_tokens = (
             scheduler_output.pending_structured_output_tokens
         )
@@ -40,15 +42,22 @@ class AsyncScheduler(Scheduler):
                 scheduler_output.has_structured_output_requests
                 and request.use_structured_output
             ):
-                pending_structured_output_tokens |= request.num_output_placeholders > 0
+                pending_structured_output_tokens |= (
+                    request.num_output_placeholders > 0
+                    or (self.sink_rejection and cur_num_spec_tokens > 0)
+                )
                 structured_output_spec_decode |= cur_num_spec_tokens > 0
-            request.num_output_placeholders += (
-                self.num_sampled_tokens_per_step + cur_num_spec_tokens
+            added_placeholders = (
+                cur_num_spec_tokens
+                if self.sink_rejection
+                else self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )
-            request.num_output_placeholder_steps += 1
+            request.num_output_placeholders += added_placeholders
+            if added_placeholders > 0:
+                request.num_output_placeholder_steps += 1
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = spec_token_placeholders
+            request.spec_token_ids = list(spec_token_placeholders)
 
             # Set the next step index in which this request is eligible to be
             # scheduled for decode (for PP microbatching).
@@ -60,3 +69,9 @@ class AsyncScheduler(Scheduler):
         scheduler_output.has_structured_output_spec_decode = (
             structured_output_spec_decode
         )
+
+    def _hold_sink_provisional(
+        self, request, token_id: int, logprobs=None
+    ) -> None:
+        request.sink_provisional = token_id
+        request.sink_provisional_logprobs = logprobs

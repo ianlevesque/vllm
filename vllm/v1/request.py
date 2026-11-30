@@ -236,6 +236,15 @@ class Request:
         # the scheduler when --per-request-spec-decode-metrics is set (eagerly on
         # add_request, then observed each verify step); stays None otherwise.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+        # Attention-sink detector & draft-zero rejection state.
+        self.sink_metrics: Any = None
+        self.sink_provisional: int | None = None
+        self.sink_provisional_logprobs: Any = None
+        self.sink_prompt_logprobs: Any = None
+        self.sink_prompt_token_id_logprobs: Any = None
+        self.sink_draft_zero: bool = False
+        # Copy drafts: drafts requested by the worker copy state for next steps.
+        self.copy_draft_alloc = 0
 
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it

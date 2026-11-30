@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+import array
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from pickle import PickleBuffer
+from typing import TYPE_CHECKING, Any, overload
+
+import numpy as np
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
@@ -39,10 +43,118 @@ else:
     Request = object
 
 
+# Minimum token-sequence length packed into an int32 PickleBuffer for
+# zero-copy / single-memcpy IPC across EngineCore -> worker MessageQueue.
+INT32_TOKEN_IDS_MIN_LEN = 256
+_PROMPT_PREFIX_SENTINEL = "_PromptPrefixLen"
+
+
+def _rebuild_int32_token_ids(buf: Any) -> "Int32TokenIds":
+    # In-band PickleBuffer (< 1 MiB) arrives as a freshly allocated bytearray;
+    # ZMQ overflow frames own their message buffer independently. Both can be
+    # wrapped with zero copies. Shared-memory ring chunks arrive as memoryview
+    # and must be copied before the ring slot is released.
+    if isinstance(buf, (bytearray, bytes)) or type(buf).__name__ == "Frame":
+        try:
+            return Int32TokenIds(np.frombuffer(buf, dtype=np.int32))
+        except ValueError:
+            pass
+    return Int32TokenIds(np.frombuffer(buf, dtype=np.int32).copy())
+
+
+class Int32TokenIds(Sequence[int]):
+    """Compact 1D int32 token-ID sequence backed by a NumPy array.
+
+    Serializes through protocol-5 `PickleBuffer` so `MessageQueue` transfers
+    one contiguous 4-byte/token buffer instead of pickling and allocating one
+    `PyLongObject` per token on every worker rank, while exposing both
+    `Sequence[int]` operations and `__array__` for zero-copy NumPy/UVA
+    consumers.
+    """
+
+    __slots__ = ("_arr", "_list_cache")
+
+    def __init__(self, arr: np.ndarray) -> None:
+        self._arr = np.ascontiguousarray(arr, dtype=np.int32)
+        self._list_cache: list[int] | None = None
+
+    @classmethod
+    def from_sequence(
+        cls, tokens: Sequence[int] | np.ndarray | array.array
+    ) -> "Int32TokenIds | None":
+        if isinstance(tokens, Int32TokenIds):
+            return tokens
+        if isinstance(tokens, np.ndarray):
+            if tokens.dtype == np.int32 and tokens.ndim == 1:
+                return cls(tokens)
+            try:
+                return cls(tokens.astype(np.int32, copy=False))
+            except (OverflowError, TypeError, ValueError):
+                return None
+        if isinstance(tokens, array.array) and tokens.typecode == "i":
+            return cls(np.frombuffer(tokens, dtype=np.int32))
+        try:
+            arr = array.array("i", tokens)
+        except (OverflowError, TypeError):
+            return None
+        return cls(np.frombuffer(arr, dtype=np.int32))
+
+    def __len__(self) -> int:
+        return int(self._arr.shape[0])
+
+    def __bool__(self) -> bool:
+        return bool(self._arr.shape[0])
+
+    @overload
+    def __getitem__(self, idx: int) -> int: ...
+
+    @overload
+    def __getitem__(self, idx: slice) -> "Int32TokenIds": ...
+
+    def __getitem__(self, idx: int | slice) -> "int | Int32TokenIds":
+        if isinstance(idx, slice):
+            return Int32TokenIds(self._arr[idx])
+        return int(self._arr[idx])
+
+    def __iter__(self):
+        return iter(self.tolist())
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        if dtype is None and not copy:
+            return self._arr
+        return np.asarray(self._arr, dtype=dtype, copy=copy)
+
+    def tolist(self) -> list[int]:
+        if self._list_cache is None:
+            self._list_cache = self._arr.tolist()
+        return self._list_cache
+
+    def copy(self) -> "Int32TokenIds":
+        return Int32TokenIds(self._arr.copy())
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Int32TokenIds):
+            return np.array_equal(self._arr, other._arr)
+        if isinstance(other, list):
+            return len(self._arr) == len(other) and self.tolist() == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(self.tolist())
+
+    def __reduce_ex__(self, protocol: int):
+        if protocol >= 5:
+            return (
+                _rebuild_int32_token_ids,
+                (PickleBuffer(self._arr.view(np.uint8)),),
+            )
+        return (_rebuild_int32_token_ids, (self._arr.tobytes(),))
+
+
 @dataclass
 class NewRequestData:
     req_id: str
-    prompt_token_ids: list[int] | None
+    prompt_token_ids: list[int] | Int32TokenIds | None
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
     pooling_params: PoolingParams | None
@@ -50,9 +162,10 @@ class NewRequestData:
     num_computed_tokens: int
     lora_request: LoRARequest | None
     # All the tokens to prefill: the prompt, plus any generated tokens on resume.
-    prefill_token_ids: list[int]
+    prefill_token_ids: list[int] | Int32TokenIds | None = None
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
+    is_streaming_input: bool = False
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
@@ -61,12 +174,54 @@ class NewRequestData:
         cls,
         request: Request,
         block_ids: tuple[list[int], ...],
-        prefill_token_ids: list[int],
+        prefill_token_ids: list[int] | Int32TokenIds | None = None,
         uses_mrope: bool = False,
     ) -> "NewRequestData":
+        prompt_token_ids: list[int] | Int32TokenIds | None = request.prompt_token_ids
+        if request.prompt_is_token_ids is None and prompt_token_ids is not None:
+            is_request_all_tokens = prefill_token_ids is getattr(
+                request, "_all_token_ids", None
+            ) or prefill_token_ids is getattr(request, "prefill_token_ids", None)
+            output_tokens = getattr(request, "_output_token_ids", None)
+            if is_request_all_tokens and not output_tokens:
+                prefill_token_ids = prompt_token_ids
+
+            if len(prompt_token_ids) >= INT32_TOKEN_IDS_MIN_LEN:
+                get_packed = getattr(request, "_get_packed_prompt_token_ids", None)
+                packed_arr = get_packed() if get_packed is not None else None
+                prompt_packed = (
+                    Int32TokenIds.from_sequence(packed_arr)
+                    if packed_arr is not None
+                    else Int32TokenIds.from_sequence(prompt_token_ids)
+                )
+                if prompt_packed is not None:
+                    if prefill_token_ids is prompt_token_ids:
+                        prompt_token_ids = prompt_packed
+                        prefill_token_ids = prompt_packed
+                    elif prefill_token_ids is None:
+                        prompt_token_ids = prompt_packed
+                    elif is_request_all_tokens and output_tokens:
+                        tail_packed = Int32TokenIds.from_sequence(output_tokens)
+                        if tail_packed is not None:
+                            full_arr = np.empty(
+                                len(prompt_packed) + len(tail_packed), dtype=np.int32
+                            )
+                            full_arr[: len(prompt_packed)] = prompt_packed._arr
+                            full_arr[len(prompt_packed) :] = tail_packed._arr
+                            prefill_packed = Int32TokenIds(full_arr)
+                            prefill_token_ids = prefill_packed
+                            prompt_token_ids = prefill_packed[: len(prompt_packed)]
+                        else:
+                            prompt_token_ids = prompt_packed
+                    elif len(prefill_token_ids) >= INT32_TOKEN_IDS_MIN_LEN:
+                        prefill_packed = Int32TokenIds.from_sequence(prefill_token_ids)
+                        if prefill_packed is not None:
+                            prefill_token_ids = prefill_packed
+                        prompt_token_ids = prompt_packed
+
         return cls(
             req_id=request.request_id,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=prompt_token_ids,
             mm_features=strip_covered_mm_data(
                 request.mm_features,
                 request.num_computed_tokens,
@@ -80,10 +235,77 @@ class NewRequestData:
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
+            is_streaming_input=getattr(request, "streaming_queue", None) is not None,
             replay_start=request.replay_start,
         )
 
-    def __setstate__(self, state: dict) -> None:
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        prompt_ids = state.get("prompt_token_ids")
+        prefill_ids = state.get("prefill_token_ids")
+        if self.prompt_is_token_ids is None:
+            if (
+                prompt_ids is not None
+                and prefill_ids is not None
+                and len(prefill_ids) >= INT32_TOKEN_IDS_MIN_LEN
+            ):
+                if prompt_ids is prefill_ids:
+                    packed = Int32TokenIds.from_sequence(prefill_ids)
+                    if packed is not None:
+                        state["prefill_token_ids"] = packed
+                        state["prompt_token_ids"] = (
+                            _PROMPT_PREFIX_SENTINEL,
+                            len(packed),
+                        )
+                        return state
+                packed_prefill = Int32TokenIds.from_sequence(prefill_ids)
+                packed_prompt = Int32TokenIds.from_sequence(prompt_ids)
+                if packed_prefill is not None and packed_prompt is not None:
+                    state["prefill_token_ids"] = packed_prefill
+                    prompt_len = len(packed_prompt)
+                    if prompt_len <= len(packed_prefill) and np.array_equal(
+                        packed_prefill._arr[:prompt_len], packed_prompt._arr
+                    ):
+                        state["prompt_token_ids"] = (
+                            _PROMPT_PREFIX_SENTINEL,
+                            prompt_len,
+                        )
+                    else:
+                        state["prompt_token_ids"] = packed_prompt
+                    return state
+
+            if (
+                prompt_ids is not None
+                and not isinstance(prompt_ids, Int32TokenIds)
+                and len(prompt_ids) >= INT32_TOKEN_IDS_MIN_LEN
+            ):
+                packed_prompt = Int32TokenIds.from_sequence(prompt_ids)
+                if packed_prompt is not None:
+                    state["prompt_token_ids"] = packed_prompt
+            if (
+                prefill_ids is not None
+                and not isinstance(prefill_ids, Int32TokenIds)
+                and len(prefill_ids) >= INT32_TOKEN_IDS_MIN_LEN
+            ):
+                packed_prefill = Int32TokenIds.from_sequence(prefill_ids)
+                if packed_prefill is not None:
+                    state["prefill_token_ids"] = packed_prefill
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        prompt_ids = state.get("prompt_token_ids")
+        if (
+            isinstance(prompt_ids, tuple)
+            and len(prompt_ids) == 2
+            and prompt_ids[0] == _PROMPT_PREFIX_SENTINEL
+        ):
+            prompt_len = int(prompt_ids[1])
+            prefill_ids = state.get("prefill_token_ids")
+            assert prefill_ids is not None
+            if prompt_len == len(prefill_ids):
+                state["prompt_token_ids"] = prefill_ids
+            else:
+                state["prompt_token_ids"] = prefill_ids[:prompt_len]
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
         untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
@@ -288,6 +510,7 @@ class SchedulerOutput:
     # Request IDs that are preempted in this step.
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None
+    sink_draft_zero_req_ids: set[str] | None = None
 
     # Whether any of the scheduled requests use structured output.
     # Set only in async scheduling case.
@@ -332,6 +555,9 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # req_id -> number of grammar-invalidated draft tokens padded with -1.
+    num_invalid_spec_tokens: dict[str, int] = field(default_factory=dict)
 
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.

@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 import numpy as np
 import torch
@@ -317,6 +317,13 @@ class ModelRunnerOutput:
     # Drafted tokens per request that went into the target forward pass, in
     # req_ids order.
     num_verified_tokens_per_req: list[int] | None = None
+
+    # Copy drafts: per request, the drafts its copy state asks the scheduler
+    # to lay out for the step after the next one. None without copy drafts.
+    copy_draft_alloc: list[int] | None = None
+
+    # req_id -> attention-sink event of this step (spark_ds41.sampling.sink).
+    sink_events: dict[str, Any] | None = None
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
 

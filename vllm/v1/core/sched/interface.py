@@ -271,6 +271,10 @@ class SchedulerInterface(ABC):
         """Shutdown the scheduler."""
         raise NotImplementedError
 
+    def continues_prefill(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a scheduled step carries a non-final prompt chunk."""
+        return False
+
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None
 
