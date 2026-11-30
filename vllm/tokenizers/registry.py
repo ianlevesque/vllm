@@ -272,7 +272,15 @@ def get_tokenizer(
         )
         tokenizer_cls_ = TokenizersBackend
 
-    if config is not None and tokenizer_cls_ is CachedHfTokenizer:
+    from transformers.tokenization_utils_tokenizers import TokenizersBackend
+
+    if config is not None and (
+        tokenizer_cls_ is CachedHfTokenizer
+        or (
+            isinstance(tokenizer_cls_, type)
+            and issubclass(tokenizer_cls_, TokenizersBackend)
+        )
+    ):
         if not envs.VLLM_USE_MODELSCOPE and str(tokenizer_name) != requested_name:
             # AutoTokenizer selects some tokenizer classes by Hub ID
             config = copy(config)

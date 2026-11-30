@@ -21,6 +21,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
     build_per_request_timing_metrics,
+    build_sink_usage,
     build_spec_decoding_metrics,
     chat_top_logprobs_limit,
     clamp_prompt_logprobs,
@@ -125,6 +126,7 @@ def _make_completion_tokens_details(
 
 
 class OpenAIServingChat(GenerateBaseServing):
+    serves_steered_model = True
     def __init__(
         self,
         engine_client: EngineClient,
@@ -341,7 +343,7 @@ class OpenAIServingChat(GenerateBaseServing):
 
         lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
 
-        model_name = self.models.model_name(lora_request)
+        model_name = self._served_model_name(request, lora_request)
 
         # Extract data_parallel_rank from header (router can inject it)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
@@ -379,8 +381,9 @@ class OpenAIServingChat(GenerateBaseServing):
             else:
                 sampling_params = request.to_sampling_params(
                     max_tokens,
-                    self.default_sampling_params,
+                    self._default_sampling_params_for(request),
                 )
+            self._mark_steering(request, sampling_params)
 
             self._log_inputs(
                 sub_request_id,
@@ -907,6 +910,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cache_creation_tokens,
                     mm_token_counts,
                 )
+                final_usage.sink_rejection = build_sink_usage(last_res)
 
                 # In streaming, metrics ride on this final usage chunk, which is
                 # only emitted when usage reporting is enabled (i.e.
@@ -1136,6 +1140,7 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cache_creation_tokens,
             mm_token_counts,
         )
+        usage.sink_rejection = build_sink_usage(final_res)
 
         request_metadata.final_usage_info = usage
 

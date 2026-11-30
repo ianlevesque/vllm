@@ -5,6 +5,7 @@
 
 """Anthropic Messages API serving handler."""
 
+import enum
 import json
 import logging
 import time
@@ -73,6 +74,37 @@ from vllm.renderers.params import (
 )
 
 logger = init_logger(__name__)
+
+
+class InlineSystemMode(enum.Enum):
+    """Where mid-conversation system messages (for example Claude Code's
+    system reminders) go in the converted chat request."""
+
+    # The chat template renders system messages anywhere: keep them in place.
+    KEEP = "keep"
+    # The template wants the system message first: keep the text in place as
+    # a user message, so the cached prefix of the conversation stays valid.
+    AS_USER = "as_user"
+    # The template rejects that too: merge the text into the leading system
+    # message. Every new inline message then invalidates the cached prefix.
+    MERGE = "merge"
+
+
+# Probe conversations for detect_inline_system_mode.
+_INLINE_SYSTEM_PROBE = [
+    {"role": "system", "content": "t"},
+    {"role": "user", "content": "t"},
+    {"role": "assistant", "content": "t"},
+    {"role": "system", "content": "t"},
+    {"role": "user", "content": "t"},
+]
+_INLINE_AS_USER_PROBE = [
+    {"role": "system", "content": "t"},
+    {"role": "user", "content": "t"},
+    {"role": "assistant", "content": "t"},
+    {"role": "user", "content": "t"},
+    {"role": "user", "content": "t"},
+]
 
 
 class _StreamError(Exception):
@@ -293,6 +325,8 @@ class AnthropicServingMessages(OpenAIServingChat):
             enable_log_deltas=enable_log_deltas,
             default_chat_template_kwargs=default_chat_template_kwargs,
         )
+        self._chat_template = chat_template
+        self._inline_system_mode: InlineSystemMode | None = None
         self._merge_inline_system = self._should_merge_inline_system(online_renderer)
         self.disabled_thinking_effort_resolver = DisabledThinkingEffortResolver(
             online_renderer, disabled_thinking_effort
@@ -301,6 +335,92 @@ class AnthropicServingMessages(OpenAIServingChat):
             max_tokenize_tokens,
             self.model_config.max_model_len,
         )
+
+    @staticmethod
+    def _renders_inline_probe(
+        chat_template: str | None,
+        tokenizer: Any,
+        messages: list[dict[str, str]],
+    ) -> bool:
+        try:
+            if chat_template:
+                env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+                    trim_blocks=True,
+                    lstrip_blocks=True,
+                    extensions=[jinja2.ext.loopcontrols],
+                )
+                env.from_string(chat_template).render(
+                    messages=messages, add_generation_prompt=True
+                )
+            elif tokenizer is not None:
+                tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+            else:
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _resolve_inline_system_mode(self) -> InlineSystemMode:
+        """The inline system mode of the served chat template, detected once."""
+        if self._inline_system_mode is None:
+            if not self._merge_inline_system:
+                self._inline_system_mode = InlineSystemMode.KEEP
+            else:
+                tokenizer = self.online_renderer.renderer.tokenizer
+                mode = self.detect_inline_system_mode(self._chat_template, tokenizer)
+                if mode is InlineSystemMode.KEEP:
+                    # _should_merge_inline_system rejected KEEP (e.g. a template
+                    # that renders trailing system turns after the generation
+                    # prompt); keep reminders in place as user turns if accepted.
+                    mode = (
+                        InlineSystemMode.AS_USER
+                        if self._renders_inline_probe(
+                            self._chat_template, tokenizer, _INLINE_AS_USER_PROBE
+                        )
+                        else InlineSystemMode.MERGE
+                    )
+                self._inline_system_mode = mode
+            logger.info(
+                "Anthropic Messages API: mid-conversation system messages use "
+                "inline mode %s",
+                self._inline_system_mode.value,
+            )
+        return self._inline_system_mode
+
+    @classmethod
+    def detect_inline_system_mode(
+        cls, chat_template: str | None, tokenizer: Any = None
+    ) -> InlineSystemMode:
+        """Detect how the served template takes mid-conversation system messages.
+
+        Renders probe conversations with the --chat-template, or with the
+        tokenizer's own template when there is none. Tokenizers that encode
+        messages in code, such as deepseek_v41, are probed the same way and
+        may declare ``supports_inline_system_messages``.
+
+        Args:
+            chat_template: The resolved --chat-template, or None.
+            tokenizer: The served tokenizer, used when chat_template is None.
+
+        Returns:
+            KEEP when a system message renders after the first turn, AS_USER
+            when the template accepts consecutive user messages instead, and
+            MERGE otherwise or when nothing can be rendered.
+        """
+        # A tokenizer that encodes messages in code may render a later system
+        # message as unmarked text although its format has no such message.
+        declared = None
+        if not chat_template:
+            declared = getattr(tokenizer, "supports_inline_system_messages", None)
+        if declared is not False and cls._renders_inline_probe(
+            chat_template, tokenizer, _INLINE_SYSTEM_PROBE
+        ):
+            return InlineSystemMode.KEEP
+        if cls._renders_inline_probe(chat_template, tokenizer, _INLINE_AS_USER_PROBE):
+            return InlineSystemMode.AS_USER
+        return InlineSystemMode.MERGE
 
     @classmethod
     def _should_merge_inline_system(cls, online_renderer: OnlineRenderer) -> bool:
@@ -444,25 +564,37 @@ class AnthropicServingMessages(OpenAIServingChat):
         return f"data:{media_type};base64,{data}"
 
     @classmethod
+    def _effective_inline_system_mode(
+        cls,
+        inline_system: InlineSystemMode | None,
+        merge_inline_system: bool,
+    ) -> InlineSystemMode:
+        if inline_system is not None:
+            return inline_system
+        return InlineSystemMode.MERGE if merge_inline_system else InlineSystemMode.KEEP
+
+    @classmethod
     def to_chat_completion_request(
         cls,
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         *,
+        inline_system: InlineSystemMode | None = None,
         merge_inline_system: bool = False,
         disabled_thinking_effort: AnthropicDisabledThinkingEffort = "none",
     ) -> ChatCompletionRequest:
         """Convert Anthropic message format to OpenAI format."""
+        mode = cls._effective_inline_system_mode(inline_system, merge_inline_system)
         openai_messages: list[dict[str, Any]] = []
 
         cls._convert_system_message(
             anthropic_request,
             openai_messages,
-            merge_inline_system=merge_inline_system,
+            inline_system=mode,
         )
         cls._convert_messages(
             anthropic_request.messages,
             openai_messages,
-            merge_inline_system=merge_inline_system,
+            inline_system=mode,
         )
         req = cls._build_base_request(anthropic_request, openai_messages)
         cls._handle_streaming_options(req, anthropic_request)
@@ -478,9 +610,11 @@ class AnthropicServingMessages(OpenAIServingChat):
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         openai_messages: list[dict[str, Any]],
         *,
+        inline_system: InlineSystemMode | None = None,
         merge_inline_system: bool = False,
     ) -> None:
         """Convert Anthropic system message to OpenAI format."""
+        mode = cls._effective_inline_system_mode(inline_system, merge_inline_system)
         system_parts: list[str] = []
 
         # Top-level system field
@@ -496,10 +630,10 @@ class AnthropicServingMessages(OpenAIServingChat):
                             continue
                         system_parts.append(block.text)
 
-        # When the template requires system-first ordering, extract inline
-        # system messages from the messages array and merge them into the
+        # When the template accepts neither inline system messages nor
+        # consecutive user messages, merge inline system messages into the
         # top-level block so the template doesn't reject them.
-        if merge_inline_system:
+        if mode == InlineSystemMode.MERGE:
             for msg in anthropic_request.messages:
                 if msg.role != "system":
                     continue
@@ -532,9 +666,11 @@ class AnthropicServingMessages(OpenAIServingChat):
         messages: list,
         openai_messages: list[dict[str, Any]],
         *,
+        inline_system: InlineSystemMode | None = None,
         merge_inline_system: bool = False,
     ) -> None:
         """Convert Anthropic messages to OpenAI format."""
+        mode = cls._effective_inline_system_mode(inline_system, merge_inline_system)
         for msg in messages:
             # Handle system messages in-place: extract text, strip billing
             # headers, and only emit if there is real content.  This avoids
@@ -542,11 +678,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             # doesn't strip billing headers and may produce messages with
             # no "content" key.
             if msg.role == "system":
-                if merge_inline_system:
+                if mode == InlineSystemMode.MERGE:
                     continue  # already merged into top-level by _convert_system_message
                 text = cls._extract_system_text(msg)
                 if text:
-                    openai_messages.append({"role": "system", "content": text})
+                    role = "user" if mode == InlineSystemMode.AS_USER else "system"
+                    openai_messages.append({"role": role, "content": text})
                 continue
 
             openai_msg: dict[str, Any] = {"role": msg.role}  # type: ignore
@@ -930,7 +1067,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         )
         chat_req = self.to_chat_completion_request(
             request,
-            merge_inline_system=self._merge_inline_system,
+            inline_system=self._resolve_inline_system_mode(),
             disabled_thinking_effort=disabled_thinking_effort,
         )
         if logger.isEnabledFor(logging.DEBUG):
@@ -1351,7 +1488,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         )
         chat_req = self.to_chat_completion_request(
             request,
-            merge_inline_system=self._merge_inline_system,
+            inline_system=self._resolve_inline_system_mode(),
             disabled_thinking_effort=disabled_thinking_effort,
         )
         result = await self.render_chat_request(

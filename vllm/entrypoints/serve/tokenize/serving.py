@@ -32,6 +32,7 @@ logger = init_logger(__name__)
 
 
 class ServingTokenization(BaseServing):
+    serves_steered_model = True
     def __init__(
         self,
         models: OpenAIServingModels | OpenAIModelRegistry,

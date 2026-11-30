@@ -17,6 +17,10 @@ from vllm.entrypoints.anthropic.protocol import (
     translate_error_type,
 )
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
+from vllm.entrypoints.serve.utils.sse_keep_alive import (
+    get_sse_keep_alive_interval,
+    with_sse_keep_alive,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
@@ -84,7 +88,11 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
         logger.debug("Anthropic Messages Response: %s", resp)
         return JSONResponse(content=resp)
 
-    return StreamingResponse(content=generator, media_type="text/event-stream")
+    keep_alive_interval = get_sse_keep_alive_interval(raw_request)
+    return StreamingResponse(
+        content=with_sse_keep_alive(generator, keep_alive_interval),
+        media_type="text/event-stream",
+    )
 
 
 @router.post(

@@ -10,9 +10,10 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
+from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
 
-from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
@@ -36,12 +37,23 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
+        if (
+            self.tokenizer is not None
+            and not isinstance(self.tokenizer, ThreadSafeHFTokenizerMixin)
+            and config.model_config.renderer_num_workers > 1
+        ):
+            maybe_make_thread_pool(self.tokenizer, 0)
+            if self._executor is not None and hasattr(self.tokenizer, "encode"):
+                self._executor.submit(self.tokenizer.encode, " ")
 
     def _apply_chat_template(self, *args, **kwargs):
-        return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
+        return self.get_tokenizer().apply_chat_template(*args, **kwargs)
 
     def _build_prompt(self, rendered, mm_data, mm_uuids) -> DictPrompt:
-        prompt_raw, image_order = rendered
+        if isinstance(rendered, tuple):
+            prompt_raw, image_order = rendered
+        else:
+            prompt_raw, image_order = rendered, None
         prompt = parse_dec_only_prompt(prompt_raw)
         image_uuids = (mm_uuids or {}).get("image", [])
         if image_order is not None and (
@@ -115,9 +127,9 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         return conversation, self._build_prompt(rendered, mm_data, mm_uuids)
 
 
-class DeepseekV41Renderer(DeepseekV4Renderer):
-    def _apply_chat_template(self, *args, **kwargs):
-        image_order: list[int] = []
-        kwargs["image_order"] = image_order
-        prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
-        return prompt_raw, image_order
+def __getattr__(name: str):
+    if name == "DeepseekV41Renderer":
+        from .deepseek_v41 import DeepseekV41Renderer
+
+        return DeepseekV41Renderer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

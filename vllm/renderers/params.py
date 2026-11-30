@@ -25,7 +25,9 @@ logger = init_logger(__name__)
 
 _S = TypeVar("_S", list[int], "torch.Tensor")
 
-ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+ReasoningEffort = Literal[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
+]
 
 # Prompt keys whose entry i describes token i of the prompt, so they must be
 # reduced with the same slice as the prompt tokens themselves. Anything added

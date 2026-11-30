@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from abc import ABC, abstractmethod
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -35,6 +36,7 @@ from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
 from ..inputs import (
     MultiModalFieldConfig,
+    MultiModalFieldElem,
     MultiModalFlatField,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -1040,6 +1042,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self,
         info: _I,
         dummy_inputs: "BaseDummyInputsBuilder[_I]",
+        *,
+        cache: BaseMultiModalProcessorCache | None = None,
     ) -> None:
         super().__init__()
 
@@ -1052,8 +1056,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         self.info = info
         self.dummy_inputs = dummy_inputs
+        self.cache = cache
 
         self.data_parser = self.info.get_data_parser()
+        self._prefix_metadata_cache_max_entries = 512
+        self._prefix_metadata_cache: OrderedDict[
+            str, tuple[dict[str, MultiModalFieldElem], Sequence[ResolvedPromptUpdate]]
+        ] = OrderedDict()
+        self._prefix_metadata_lock = threading.Lock()
+
+    def clear_prefix_metadata_cache(self) -> None:
+        with self._prefix_metadata_lock:
+            self._prefix_metadata_cache.clear()
 
     def get_dummy_inputs(
         self,
@@ -1568,6 +1582,166 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             prompt_updates=mm_prompt_updates,
         )
 
+    def _apply_hf_processor_with_prefix_metadata_cache(
+        self,
+        inputs: ProcessorInputs,
+        timing_ctx: TimingContext,
+    ) -> MultiModalProcessingResult:
+        with timing_ctx.record("get_mm_hashes"):
+            mm_hashes = self._get_mm_hashes(inputs)
+
+        mm_is_cached: dict[str, list[bool]] = {}
+        mm_missing_data: dict[str, list[object]] = {}
+        has_missing = False
+        any_cached = False
+        with self._prefix_metadata_lock:
+            for modality, hashes in mm_hashes.items():
+                modality_items = inputs.mm_data_items.get(modality, [])
+                is_cached_list: list[bool] = []
+                missing_list: list[object] = []
+                for idx, item_hash in enumerate(hashes):
+                    raw_item = modality_items[idx] if idx < len(modality_items) else None
+                    cached = (
+                        raw_item is not None
+                        and item_hash in self._prefix_metadata_cache
+                    )
+                    if cached:
+                        any_cached = True
+                        self._prefix_metadata_cache.move_to_end(item_hash)
+                    else:
+                        if raw_item is None:
+                            raise ValueError(
+                                f"Cache miss for {modality} at index {idx} "
+                                f"but data is not provided."
+                            )
+                        missing_list.append(raw_item)
+                        has_missing = True
+                    is_cached_list.append(cached)
+                mm_is_cached[modality] = is_cached_list
+                mm_missing_data[modality] = missing_list
+
+        missing_processor_kwargs = self._get_cache_missing_processor_kwargs(
+            inputs, mm_is_cached
+        )
+
+        if has_missing:
+            if not any_cached:
+                mm_missing_data_items = inputs.mm_data_items
+            else:
+                mm_missing_data_items = self.info.parse_mm_data(
+                    mm_missing_data, validate=False
+                )
+            with timing_ctx.record("apply_hf_processor"):
+                mm_missing_processed_data = self._apply_hf_processor_main(
+                    mm_missing_data_items,
+                    missing_processor_kwargs,
+                )
+            mm_missing_kwargs = MultiModalKwargsItems.from_hf_inputs(
+                mm_missing_processed_data,
+                self._get_mm_fields_config(
+                    mm_missing_processed_data, missing_processor_kwargs
+                ),
+            )
+            mm_missing_prompt_updates = self._get_mm_prompt_updates(
+                mm_missing_data_items,
+                missing_processor_kwargs,
+                mm_missing_kwargs,
+            )
+        else:
+            mm_missing_kwargs = MultiModalKwargsItems()
+            mm_missing_prompt_updates = {}
+
+        mm_missing_next_idx = defaultdict[str, int](lambda: 0)
+        merged_kwargs = defaultdict[str, list[MultiModalKwargsItem | None]](list)
+        merged_prompt_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](
+            list
+        )
+
+        for modality, hashes in mm_hashes.items():
+            missing_kwargs = mm_missing_kwargs.get(modality, [])
+            missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
+            modality_items = inputs.mm_data_items.get(modality, [])
+
+            for item_idx, item_hash in enumerate(hashes):
+                if not mm_is_cached[modality][item_idx]:
+                    missing_next_idx = mm_missing_next_idx[modality]
+                    kwargs_item = missing_kwargs[missing_next_idx]
+                    updates_item = missing_prompt_updates[missing_next_idx]
+                    mm_missing_next_idx[modality] += 1
+
+                    keep_on_cpu_elems = {
+                        k: elem
+                        for k, elem in kwargs_item.items()
+                        if elem.field.keep_on_cpu
+                    }
+                    with self._prefix_metadata_lock:
+                        self._prefix_metadata_cache[item_hash] = (
+                            keep_on_cpu_elems,
+                            updates_item,
+                        )
+                        self._prefix_metadata_cache.move_to_end(item_hash)
+                        while (
+                            len(self._prefix_metadata_cache)
+                            > self._prefix_metadata_cache_max_entries
+                        ):
+                            self._prefix_metadata_cache.popitem(last=False)
+
+                    merged_kwargs[modality].append(kwargs_item)
+                    merged_prompt_updates[modality].append(
+                        [
+                            self._recompute_cached_prompt_update(update, item_idx)
+                            for update in updates_item
+                        ]
+                    )
+                else:
+                    with self._prefix_metadata_lock:
+                        keep_on_cpu_elems, cached_updates = (
+                            self._prefix_metadata_cache[item_hash]
+                        )
+                    raw_item = modality_items[item_idx]
+                    hf_kwargs = inputs.hf_processor_mm_kwargs
+
+                    def _make_materializer(
+                        _mod: str = modality,
+                        _raw: object = raw_item,
+                        _hf_kw: Mapping[str, object] = hf_kwargs,
+                    ) -> Callable[[], Mapping[str, MultiModalFieldElem]]:
+                        def _materialize() -> Mapping[str, MultiModalFieldElem]:
+                            single_items = self.info.parse_mm_data(
+                                {_mod: [_raw]}, validate=False
+                            )
+                            processed = self._apply_hf_processor_main(
+                                single_items,
+                                _hf_kw,
+                            )
+                            kw_items = MultiModalKwargsItems.from_hf_inputs(
+                                processed,
+                                self._get_mm_fields_config(processed, _hf_kw),
+                            )
+                            return kw_items[_mod][0].data
+
+                        return _materialize
+
+                    lazy_kwargs_item = MultiModalKwargsItem(
+                        lazy_materializer=_make_materializer(),
+                        lazy_mm_hash=item_hash,
+                        keep_on_cpu_elems=keep_on_cpu_elems,
+                    )
+                    merged_kwargs[modality].append(lazy_kwargs_item)
+                    merged_prompt_updates[modality].append(
+                        [
+                            self._recompute_cached_prompt_update(update, item_idx)
+                            for update in cached_updates
+                        ]
+                    )
+
+        return MultiModalProcessingResult(
+            prompt_ids=self._postprocess_prompt(inputs.prompt),
+            kwargs=MultiModalKwargsItems(merged_kwargs),
+            hashes=mm_hashes,
+            prompt_updates=dict(merged_prompt_updates),
+        )
+
     def _cached_apply_hf_processor(
         self,
         inputs: ProcessorInputs,
@@ -1576,13 +1750,21 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """Apply the HF processor on the full prompt text,
         caching the results and reusing cached results.
         """
-        cache = inputs.cache
+        cache = inputs.cache if inputs.cache is not None else self.cache
         has_passthrough_data = any(
             len(items.get_passthrough_data()) > 0
             for items in inputs.mm_data_items.values()
         )
 
-        if cache is None or has_passthrough_data:
+        if has_passthrough_data:
+            return self._apply_hf_processor(inputs, timing_ctx)
+        if cache is None:
+            vllm_config = getattr(self.info.ctx, "vllm_config", None)
+            cache_config = getattr(vllm_config, "cache_config", None)
+            if getattr(cache_config, "enable_prefix_caching", False):
+                return self._apply_hf_processor_with_prefix_metadata_cache(
+                    inputs, timing_ctx
+                )
             return self._apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("get_mm_hashes"):

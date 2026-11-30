@@ -26,13 +26,14 @@ class LexToken:
     terminal: str
     value: str
     token_count: int = 0
+    token_id_spans: tuple[tuple[int, int], ...] = ()
 
 
 class LexerShape:
     """Immutable pre-computed data derived from terminal definitions.
 
-    Created once per `ParserEngineConfig` and shared across all
-    `IncrementalLexer` instances that use the same config.
+    Created once per :class:`ParserEngineConfig` and shared across all
+    :class:`IncrementalLexer` instances that use the same config.
     """
 
     __slots__ = (
@@ -84,7 +85,7 @@ class IncrementalLexer:
 
     The key feature is **prefix-match buffering**: when the text in the
     buffer could be the start of a multi-character terminal (e.g.
-    `"<tool_"` that could become `"<tool_call>"`), the lexer holds
+    ``"<tool_"`` that could become ``"<tool_call>"``), the lexer holds
     the text rather than emitting it.  When the next chunk arrives, it
     either completes the terminal or flushes the buffered text as
     content.
@@ -97,6 +98,7 @@ class IncrementalLexer:
         self,
         terminals: list[TerminalDef] | LexerShape,
         content_terminal: str = CONTENT_TERMINAL,
+        token_id_guards: Mapping[str, str] | None = None,
     ) -> None:
         if isinstance(terminals, LexerShape):
             shape = terminals
@@ -107,6 +109,9 @@ class IncrementalLexer:
         self.content_terminal = content_terminal
         self.buffer = ""
         self._token_counts: list[int] = []
+        self._token_id_guards = token_id_guards or {}
+        self.require_token_ids = False
+        self._token_id_spans: list[tuple[int, int]] = []
 
         self._literal_strings = shape.literal_strings
         self._max_literal_len = shape.max_literal_len
@@ -118,12 +123,15 @@ class IncrementalLexer:
     def reset(self) -> None:
         self.buffer = ""
         self._token_counts.clear()
+        self._token_id_spans.clear()
+        self.require_token_ids = False
 
     def feed(
         self,
         text: str,
         token_texts: tuple[str, ...] = (),
         token_count: int = 0,
+        token_id_spans: tuple[tuple[int, int], ...] = (),
     ) -> list[LexToken]:
         char_token_counts = self._char_token_counts(text, token_texts, token_count)
         if not self.buffer and self._has_only_literals and self._literal_first_chars:
@@ -131,7 +139,18 @@ class IncrementalLexer:
                 if ch in self._literal_first_chars:
                     break
             else:
-                return [LexToken(self.content_terminal, text, sum(char_token_counts))]
+                return [
+                    LexToken(
+                        self.content_terminal,
+                        text,
+                        sum(char_token_counts),
+                        token_id_spans,
+                    )
+                ]
+        offset = len(self.buffer)
+        self._token_id_spans.extend(
+            (start + offset, end + offset) for start, end in token_id_spans
+        )
         self.buffer += text
         self._token_counts.extend(char_token_counts)
         return self._drain()
@@ -142,7 +161,7 @@ class IncrementalLexer:
             tokens.extend(self._drain(final=True))
         if self.buffer:
             tokens.append(
-                LexToken(self.content_terminal, self.buffer, sum(self._token_counts))
+                self._make_token(self.content_terminal, self.buffer, len(self.buffer))
             )
             self.buffer = ""
             self._token_counts.clear()
@@ -176,82 +195,126 @@ class IncrementalLexer:
             counts[0] = token_count
         return counts
 
+    def _make_token(self, terminal: str, value: str, length: int) -> LexToken:
+        token_count = sum(self._token_counts[:length])
+        del self._token_counts[:length]
+        spans = tuple(
+            (start, end) for start, end in self._token_id_spans if end <= length
+        )
+        self._token_id_spans = [
+            (start - length, end - length)
+            for start, end in self._token_id_spans
+            if start >= length
+        ]
+        return LexToken(terminal, value, token_count, spans)
+
+    def _accept_match(self, terminal: str, literal: str) -> bool:
+        atom = self._token_id_guards.get(terminal)
+        if not self.require_token_ids or atom is None:
+            return True
+        offset = literal.find(atom)
+        if offset < 0:
+            return False
+        return (offset, offset + len(atom)) in self._token_id_spans
+
     def _drain(self, *, final: bool = False) -> list[LexToken]:
-        # Walk an index through the buffer and trim it once at the end, so
-        # draining a long buffer costs time linear in its length.
         tokens: list[LexToken] = []
         first_chars = self._literal_first_chars
         content_terminal = self.content_terminal
         has_only_literals = self._has_only_literals
         literals_by_first = self._literals_by_first
         prefix_set = self._prefix_set
-        max_literal_len = self._max_literal_len
-        buf = self.buffer
-        counts = self._token_counts
-        n = len(buf)
-        pos = 0
 
-        def emit(terminal: str, end: int, value: str | None = None) -> None:
-            nonlocal pos
-            tokens.append(
-                LexToken(
-                    terminal,
-                    buf[pos:end] if value is None else value,
-                    sum(counts[pos:end]),
-                )
-            )
-            pos = end
-
-        while pos < n:
+        while self.buffer:
             if has_only_literals and first_chars:
-                for i in range(pos, n):
-                    if buf[i] in first_chars:
+                has_potential = False
+                for ch in self.buffer:
+                    if ch in first_chars:
+                        has_potential = True
                         break
-                else:
-                    emit(content_terminal, n)
+                if not has_potential:
+                    tokens.append(
+                        self._make_token(
+                            content_terminal, self.buffer, len(self.buffer)
+                        )
+                    )
+                    self.buffer = ""
+                    self._token_counts.clear()
                     break
 
             best_match: tuple[str, str, int] | None = None
 
-            first = buf[pos]
+            first = self.buffer[0]
             for lit, name in literals_by_first.get(first, ()):
-                if buf.startswith(lit, pos) and (
-                    best_match is None or len(lit) > best_match[2]
+                if (
+                    self.buffer.startswith(lit)
+                    and self._accept_match(name, lit)
+                    and (best_match is None or len(lit) > best_match[2])
                 ):
                     best_match = (name, lit, len(lit))
 
-            # If the rest of the buffer is both a complete literal and the
-            # prefix of a longer literal, wait for the next chunk. For example,
+            # If the current buffer is both a complete literal and the prefix
+            # of a longer literal, wait for the next chunk. For example,
             # "<invoke name=" should not be emitted before the next chunk
             # proves whether this is the quoted form '<invoke name="'.
-            rest = buf[pos:] if n - pos < max_literal_len else None
-            if rest is not None and rest in prefix_set and not final:
+            if self.buffer in prefix_set and not final:
                 if best_match is not None:
                     longer_match = False
                     for lit, _ in literals_by_first.get(first, ()):
-                        if len(lit) > best_match[2] and lit.startswith(rest):
+                        if len(lit) > best_match[2] and lit.startswith(self.buffer):
                             longer_match = True
                             break
                     if not longer_match:
-                        emit(best_match[0], pos + best_match[2], best_match[1])
+                        tokens.append(
+                            self._make_token(
+                                best_match[0],
+                                best_match[1],
+                                best_match[2],
+                            )
+                        )
+                        self.buffer = self.buffer[best_match[2] :]
                         continue
                     break
                 else:
                     break
 
             if best_match is not None:
-                emit(best_match[0], pos + best_match[2], best_match[1])
+                tokens.append(
+                    self._make_token(
+                        best_match[0],
+                        best_match[1],
+                        best_match[2],
+                    )
+                )
+                self.buffer = self.buffer[best_match[2] :]
             else:
-                emit(content_terminal, self._find_content_boundary(buf, pos))
+                content_end = self._find_content_boundary()
+                if content_end > 0:
+                    tokens.append(
+                        self._make_token(
+                            content_terminal,
+                            self.buffer[:content_end],
+                            content_end,
+                        )
+                    )
+                    self.buffer = self.buffer[content_end:]
+                else:
+                    tokens.append(
+                        self._make_token(
+                            content_terminal,
+                            self.buffer[0],
+                            1,
+                        )
+                    )
+                    self.buffer = self.buffer[1:]
 
-        self.buffer = buf[pos:]
-        del counts[:pos]
         return tokens
 
-    def _find_content_boundary(self, buf: str, start: int) -> int:
+    def _find_content_boundary(self) -> int:
+        buf = self.buffer
         n = len(buf)
         first_chars = self._literal_first_chars
-        for i in range(start + 1, n):
+        for i in range(1, n):
             if buf[i] not in first_chars:
                 continue
             remaining = n - i

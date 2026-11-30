@@ -4,6 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from openai.types.chat.chat_completion_audio import (
@@ -66,6 +67,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
     ThinkingTokenBudget,
 )
+from vllm.tokenizers.deepseek_v41_encoding import normalize_tool_namespace
 from vllm.utils import random_uuid
 
 if TYPE_CHECKING:
@@ -215,6 +217,11 @@ class ChatCompletionToolsParam(OpenAIBaseModel):
     function: FunctionDefinition
     defer_loading: bool | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_namespace(cls, data: Any) -> Any:
+        return normalize_tool_namespace(data)
+
     @model_validator(mode="after")
     def _propagate_defer_loading(self) -> "ChatCompletionToolsParam":
         if self.defer_loading is not None and self.function.defer_loading is None:
@@ -237,6 +244,17 @@ class ChatCompletionNamedFunction(OpenAIBaseModel):
 class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     function: ChatCompletionNamedFunction
     type: Literal["function"] = "function"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_namespace(cls, data: Any) -> Any:
+        return normalize_tool_namespace(data)
+
+
+class ChatCompletionThinkingParam(OpenAIBaseModel):
+    """DeepSeek API top-level thinking switch."""
+
+    type: Literal["enabled", "disabled"]
 
 
 class ChatCompletionRequest(OpenAIBaseModel):
@@ -283,6 +301,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
+    thinking: ChatCompletionThinkingParam | None = None
     include_reasoning: bool = True
     parallel_tool_calls: bool | None = True
 
@@ -597,14 +616,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if not isinstance(data, dict):
             return data
         messages = data.get("messages")
-        if not isinstance(messages, list):
+        if not isinstance(messages, (list, tuple)):
             return data
+        data = dict(data)
+        messages = [dict(msg) if isinstance(msg, dict) else msg for msg in messages]
+        data["messages"] = messages
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
             tool_calls = msg.get("tool_calls")
-            if tool_calls is not None and not isinstance(tool_calls, list):
-                msg["tool_calls"] = list(tool_calls)
+            if isinstance(tool_calls, Iterable) and not isinstance(
+                tool_calls, (str, bytes, dict)
+            ):
+                msg["tool_calls"] = [
+                    normalize_tool_namespace(call) for call in tool_calls
+                ]
+            if isinstance(msg.get("tools"), list):
+                msg["tools"] = [normalize_tool_namespace(tool) for tool in msg["tools"]]
             reasoning_content = msg.pop("reasoning_content", None)
             if reasoning_content is not None and msg.get("reasoning") is None:
                 msg["reasoning"] = reasoning_content
@@ -661,7 +689,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
         )
 
         extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
+            add_generation_prompt=(
+                False
+                if self.continue_final_message
+                and "add_generation_prompt" not in self.model_fields_set
+                else self.add_generation_prompt
+            ),
             continue_final_message=self.continue_final_message,
             documents=self.documents,
             reasoning_effort=reasoning_effort,
@@ -672,8 +705,19 @@ class ChatCompletionRequest(OpenAIBaseModel):
         # enable_thinking to false). For templates that don't declare the
         # variable, resolve_chat_template_kwargs filters it out harmlessly.
         user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
+        if self.thinking is not None:
+            # The DeepSeek API's top-level switch sets both template spellings,
+            # so a reasoning_effort beside it cannot turn thinking back on.
+            if not {"thinking", "enable_thinking"} & user_kwargs.keys():
+                enabled = self.thinking.type == "enabled"
+                extra_kwargs["thinking"] = enabled
+                extra_kwargs["enable_thinking"] = enabled
+        elif reasoning_effort is not None:
+            enabled = reasoning_effort != "none"
+            if "enable_thinking" not in user_kwargs:
+                extra_kwargs["enable_thinking"] = enabled
+            if "thinking" not in user_kwargs:
+                extra_kwargs["thinking"] = enabled
 
         return ChatParams(
             chat_template=self.chat_template or default_template,
@@ -791,6 +835,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if prompt_logprobs is None and self.echo:
             prompt_logprobs = self.top_logprobs
 
+        if (repetition_detection := self.repetition_detection) is None:
+            repetition_detection = default_sampling_params.get("repetition_detection")
+        if (thinking_token_budget := self.thinking_token_budget) is None:
+            thinking_token_budget = default_sampling_params.get("thinking_token_budget")
+
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
@@ -825,11 +874,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,
             bad_words=self.bad_words,
-            thinking_token_budget=self.thinking_token_budget,
+            thinking_token_budget=thinking_token_budget,
             allowed_token_ids=self.allowed_token_ids,
             extra_args=extra_args or None,
             skip_clone=True,  # Created fresh per request, safe to skip clone
-            repetition_detection=self.repetition_detection,
+            repetition_detection=repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 
@@ -988,13 +1037,22 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if not isinstance(data, dict):
             return data
 
+        data = dict(data)
         tools = data.get("tools")
         # normalize empty or omitted tools to None
         if tools == []:
             tools = None
             data["tools"] = tools
+        elif isinstance(tools, Iterable) and not isinstance(
+            tools, (str, bytes, bytearray, dict)
+        ):
+            tools = [normalize_tool_namespace(tool) for tool in tools]
+            data["tools"] = tools
 
         tool_choice = data.get("tool_choice")
+        if isinstance(tool_choice, dict):
+            tool_choice = normalize_tool_namespace(tool_choice)
+            data["tool_choice"] = tool_choice
         if tools is not None:
             # omitted tool_choice defaults to auto if tools are provided
             if tool_choice is None:

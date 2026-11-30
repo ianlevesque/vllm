@@ -42,6 +42,7 @@ class ParserState(Enum):
     TOOL_NAME = auto()
     TOOL_ARGS = auto()
     TOOL_BETWEEN = auto()
+    TOOL_ARG_END_PENDING = auto()
 
 
 class ToolCallBodyCollection(Enum):
@@ -137,6 +138,13 @@ class ParserEngineConfig:
 
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
+
+    non_whitespace_transitions: dict[ParserState, Transition] = field(
+        default_factory=dict,
+    )
+
+    # Composite terminals require a genuine token-ID atom inside their spelling.
+    composite_token_id_terminals: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (

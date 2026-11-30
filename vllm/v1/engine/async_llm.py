@@ -4,10 +4,11 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from copy import copy
 from typing import Any
 
+import anyio
 import vllm.envs as envs
 from vllm import TokensPrompt
 from vllm.config import VllmConfig
@@ -228,6 +229,10 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         self._client_count = client_count
+        self._p1_cached_mm_identifiers: set[str] = set()
+        self._pending_mm_retries: dict[
+            str, tuple[EngineCoreRequest, dict[str, Callable[[], Any]]]
+        ] = {}
 
         self.output_handler: asyncio.Task | None = None
         try:
@@ -555,41 +560,113 @@ class AsyncLLM(EngineClient):
         # Create a new output collector for the request.
         queue = RequestOutputCollector(params.output_kind, request.request_id)
 
-        # Use cloned params that may have been updated in process_inputs()
-        params = request.params
-
-        if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
-            return queue
-
-        parent_params = params
-        assert isinstance(parent_params, SamplingParams)
-
-        # Fan out child requests (for n>1).
-        parent_request = ParentRequest(request)
-        child_requests: list[EngineCoreRequest] = []
-        for idx in range(parent_params.n):
-            request_id, child_params = parent_request.get_child_info(idx)
-            child_request = request if idx == parent_params.n - 1 else copy(request)
-            child_request.request_id = request_id
-            child_request.sampling_params = child_params
-            child_requests.append(child_request)
-
-        self.check_admission(parent_params.n, parent_request.request_id)
         try:
+            # Use cloned params that may have been updated in process_inputs()
+            params = request.params
+
+            if is_pooling or params.n == 1:
+                await self._add_request(request, prompt_text, None, 0, queue)
+                return queue
+
+            parent_params = params
+            assert isinstance(parent_params, SamplingParams)
+
+            # Fan out child requests (for n>1).
+            parent_request = ParentRequest(request)
+            child_requests: list[EngineCoreRequest] = []
+            for idx in range(parent_params.n):
+                request_id, child_params = parent_request.get_child_info(idx)
+                child_request = (
+                    request if idx == parent_params.n - 1 else copy(request)
+                )
+                child_request.request_id = request_id
+                child_request.sampling_params = child_params
+                child_requests.append(child_request)
+
+            self.check_admission(parent_params.n, parent_request.request_id)
             for idx, child_request in enumerate(child_requests):
-                self.output_processor.add_request(
+                await self._add_request(
                     child_request, prompt_text, parent_request, idx, queue
                 )
-
-            for child_request in child_requests:
-                await self.engine_core.add_request_async(child_request)
-                if self.log_requests:
-                    logger.info("Added request %s.", child_request.request_id)
+            return queue
         except BaseException:
-            await self.abort(parent_request.request_id, internal=True)
+            # Registration precedes the engine send's first await. Until this
+            # method returns, generate() has no queue handle with which to abort
+            # a cancelled or failed submission. Roll back all registered children
+            # through their original internal parent ID, even if request was
+            # mutated to the last child or an external ID was reused.
+            queue.close()
+            try:
+                await self.abort(queue.request_id, internal=True)
+            except (Exception, asyncio.CancelledError):
+                # abort() removes local state before attempting the engine send.
+                # Preserve the submission failure if that cleanup send also fails.
+                logger.exception(
+                    "Failed to notify the engine about failed submission %s",
+                    queue.request_id,
+                )
             raise
-        return queue
+
+    async def _maybe_prepare_mm_features_for_prefix_cache(
+        self, request: EngineCoreRequest
+    ) -> None:
+        renderer = getattr(self, "renderer", None)
+        vllm_config = getattr(self, "vllm_config", None)
+        cache_config = getattr(vllm_config, "cache_config", None)
+        if (
+            renderer is not None
+            and getattr(renderer, "mm_processor_cache", None) is None
+            and getattr(cache_config, "enable_prefix_caching", False)
+            and getattr(request, "mm_features", None)
+        ):
+            await self._prepare_mm_features_for_prefix_cache(request)
+
+    async def _prepare_mm_features_for_prefix_cache(
+        self, request: EngineCoreRequest
+    ) -> None:
+        if not request.mm_features:
+            return
+        to_materialize: list[Any] = []
+        new_identifiers: list[str] = []
+        retry_materializers: dict[str, Callable[[], Any]] = {}
+        uses_mrope = self.model_config.uses_mrope
+
+        for f in request.mm_features:
+            if f.data is None:
+                continue
+            if getattr(f.data, "is_lazy", False):
+                if (
+                    f.identifier in self._p1_cached_mm_identifiers
+                    and f.mm_hash == getattr(f.data, "_lazy_mm_hash", None)
+                ):
+                    mat = f.data.materialize_and_get
+                    retry_materializers[f.identifier] = mat
+                    if f.mm_hash:
+                        retry_materializers[f.mm_hash] = mat
+                    f.data = f.data.get_stripped_for_prefix_cache(uses_mrope)
+                else:
+                    to_materialize.append(f.data)
+                    new_identifiers.append(f.identifier)
+            else:
+                new_identifiers.append(f.identifier)
+
+        if to_materialize:
+            loop = asyncio.get_running_loop()
+
+            def _materialize_batch() -> None:
+                for item in to_materialize:
+                    item.materialize()
+
+            await loop.run_in_executor(self.renderer._mm_executor, _materialize_batch)
+
+        for ident in new_identifiers:
+            self._p1_cached_mm_identifiers.add(ident)
+
+        if retry_materializers:
+            self._pending_mm_retries[request.request_id] = (
+                request,
+                retry_materializers,
+            )
 
     async def _add_request(
         self,
@@ -606,6 +683,8 @@ class AsyncLLM(EngineClient):
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+
+        await self._maybe_prepare_mm_features_for_prefix_cache(request)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
@@ -898,7 +977,45 @@ class AsyncLLM(EngineClient):
         renderer = self.renderer
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
+        pending_mm_retries = getattr(self, "_pending_mm_retries", None)
+        p1_cached_mm_identifiers = getattr(self, "_p1_cached_mm_identifiers", None)
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+
+        async def _retry_mm_cache_miss(
+            retry_req: EngineCoreRequest,
+            materializers: dict[str, Callable[[], Any]],
+            missed_hashes: list[str],
+        ) -> None:
+            missed_set = set(missed_hashes)
+            if p1_cached_mm_identifiers is not None:
+                for h in missed_set:
+                    p1_cached_mm_identifiers.discard(h)
+                if retry_req.mm_features:
+                    for f in retry_req.mm_features:
+                        if f.identifier in missed_set or f.mm_hash in missed_set:
+                            p1_cached_mm_identifiers.discard(f.identifier)
+
+            def _materialize_missed() -> None:
+                if not retry_req.mm_features:
+                    return
+                for f in retry_req.mm_features:
+                    mat = materializers.get(f.identifier) or (
+                        materializers.get(f.mm_hash) if f.mm_hash else None
+                    )
+                    if mat is not None and (
+                        f.identifier in missed_set
+                        or f.mm_hash in missed_set
+                        or f.data is None
+                    ):
+                        f.data = mat()
+
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(renderer._mm_executor, _materialize_missed)
+            if p1_cached_mm_identifiers is not None and retry_req.mm_features:
+                for f in retry_req.mm_features:
+                    if f.data is not None:
+                        p1_cached_mm_identifiers.add(f.identifier)
+            await engine_core.add_request_async(retry_req)
 
         async def output_handler():
             try:
@@ -918,6 +1035,26 @@ class AsyncLLM(EngineClient):
                     for start in range(0, num_outputs, chunk_size):
                         end = start + chunk_size
                         outputs_slice = engine_core_outputs[start:end]
+                        if pending_mm_retries:
+                            filtered_slice = []
+                            for eco in outputs_slice:
+                                if (
+                                    eco.mm_cache_miss_hashes
+                                    and eco.request_id in pending_mm_retries
+                                ):
+                                    retry_req, materializers = pending_mm_retries.pop(
+                                        eco.request_id
+                                    )
+                                    await _retry_mm_cache_miss(
+                                        retry_req,
+                                        materializers,
+                                        eco.mm_cache_miss_hashes,
+                                    )
+                                    continue
+                                if eco.finished:
+                                    pending_mm_retries.pop(eco.request_id, None)
+                                filtered_slice.append(eco)
+                            outputs_slice = filtered_slice
                         if mm_processor_cache is not None:
                             missing_hashes = [
                                 mm_hash
@@ -985,7 +1122,23 @@ class AsyncLLM(EngineClient):
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
         all_request_ids = self.output_processor.abort_requests(request_ids, internal)
-        await self.engine_core.abort_requests_async(all_request_ids)
+        pending_mm_retries = getattr(self, "_pending_mm_retries", None)
+        if pending_mm_retries is not None:
+            for req_id in all_request_ids:
+                pending_mm_retries.pop(req_id, None)
+        with anyio.CancelScope(shield=True):
+            abort_task = asyncio.create_task(
+                self.engine_core.abort_requests_async(all_request_ids)
+            )
+            interrupted = None
+            while not abort_task.done():
+                try:
+                    await asyncio.wait((abort_task,))
+                except asyncio.CancelledError as exc:
+                    interrupted = exc
+            await abort_task
+            if interrupted is not None:
+                raise interrupted
 
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))
@@ -1043,6 +1196,8 @@ class AsyncLLM(EngineClient):
 
         """
         if clear_cache:
+            if hasattr(self, "_p1_cached_mm_identifiers"):
+                self._p1_cached_mm_identifiers.clear()
             await self.renderer.clear_mm_cache_async()
         await self.engine_core.pause_generation_async(
             mode=mode, clear_cache=clear_cache

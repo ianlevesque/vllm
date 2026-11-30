@@ -179,6 +179,12 @@ async def run_server(args, **uvicorn_kwargs) -> None:
 async def run_server_worker(
     listen_address, sock, args, client_config=None, **uvicorn_kwargs
 ) -> None:
+    try:
+        from spark_ds41.worker.cpu_affinity import apply_role_cpu_affinity
+
+        apply_role_cpu_affinity("api_server")
+    except Exception:
+        pass
     """Run a single API server worker."""
     init_parser_plugin(args)
 

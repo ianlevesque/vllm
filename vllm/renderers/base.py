@@ -255,7 +255,13 @@ class BaseRenderer(ABC, Generic[_T]):
         # Pool last: multimodal processors may add tokens while they are
         # created, and the pooled copies only see tokens added before this.
         if isinstance(self.tokenizer, HfTokenizer):
-            maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
+            maybe_make_thread_pool(self.tokenizer, 0 if pool_workers > 1 else 1)
+            if (
+                pool_workers > 1
+                and self._executor is not None
+                and hasattr(self.tokenizer, "encode")
+            ):
+                self._executor.submit(self.tokenizer.encode, " ")
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
@@ -310,6 +316,8 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_processor_cache = self._mm_processor_cache
         if mm_processor_cache is not None:
             mm_processor_cache.clear_cache()
+        if self.mm_processor is not None:
+            self.mm_processor.clear_prefix_metadata_cache()
 
         if self._mm_cache_stats is not None:
             self._mm_cache_stats.reset = True
@@ -361,6 +369,7 @@ class BaseRenderer(ABC, Generic[_T]):
                     finally:
                         if mm_processor_only_cache:
                             mm_processor_only_cache.clear_cache()
+                        self.mm_processor.clear_prefix_metadata_cache()
         finally:
             self._mm_warmup_done = True
 

@@ -545,13 +545,13 @@ def _construct_message_from_response_item(
 def extract_function_tool_names(tools: list[Tool]) -> frozenset[str]:
     names = []
     for tool in tools:
-        if tool.type == "function":
+        if tool.type in ("function", "custom"):
             names.append(tool.name)
         elif tool.type == "namespace":
             names.extend(
                 flat_namespace_tool_name(tool.name, namespaced_tool.name)
                 for namespaced_tool in tool.tools
-                if namespaced_tool.type == "function"
+                if namespaced_tool.type in ("function", "custom")
             )
     return frozenset(names)
 

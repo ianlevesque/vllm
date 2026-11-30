@@ -404,6 +404,11 @@ class CompletionRequest(OpenAIBaseModel):
                 "skip_special_tokens", True
             )
 
+        if (repetition_detection := self.repetition_detection) is None:
+            repetition_detection = default_sampling_params.get("repetition_detection")
+        if (thinking_token_budget := self.thinking_token_budget) is None:
+            thinking_token_budget = default_sampling_params.get("thinking_token_budget")
+
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
@@ -437,8 +442,8 @@ class CompletionRequest(OpenAIBaseModel):
             bad_words=self.bad_words,
             extra_args=extra_args or None,
             skip_clone=True,  # Created fresh per request, safe to skip clone
-            repetition_detection=self.repetition_detection,
-            thinking_token_budget=self.thinking_token_budget,
+            repetition_detection=repetition_detection,
+            thinking_token_budget=thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 

@@ -21,7 +21,10 @@ from vllm.entrypoints.serve.utils.api_utils import (
     with_cancellation,
 )
 from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
-from vllm.entrypoints.serve.utils.sse_keep_alive import with_sse_keep_alive
+from vllm.entrypoints.serve.utils.sse_keep_alive import (
+    get_sse_keep_alive_interval,
+    with_sse_keep_alive,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -69,10 +72,9 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             headers=metrics_header(metrics_header_format),
         )
 
-    args = getattr(raw_request.app.state, "args", None)
-    keep_alive_interval = getattr(args, "sse_keep_alive_interval", 0)
+    keep_alive_interval = get_sse_keep_alive_interval(raw_request)
     return StreamingResponse(
-        content=with_sse_keep_alive(generator, float(keep_alive_interval)),
+        content=with_sse_keep_alive(generator, keep_alive_interval),
         media_type="text/event-stream",
     )
 

@@ -86,6 +86,7 @@ from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
 )
 from vllm.sampling_params import (
+    RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
@@ -526,6 +527,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
     thinking_token_budget: ThinkingTokenBudget = None
+    repetition_detection: RepetitionDetectionParams | None = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
         description=(
@@ -698,6 +700,11 @@ class ResponsesRequest(OpenAIBaseModel):
         if isinstance(stop, str):
             stop = [stop]
 
+        if (repetition_detection := self.repetition_detection) is None:
+            repetition_detection = default_sampling_params.get("repetition_detection")
+        if (thinking_token_budget := self.thinking_token_budget) is None:
+            thinking_token_budget = default_sampling_params.get("thinking_token_budget")
+
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
         if self.kv_transfer_params:
             extra_args["kv_transfer_params"] = self.kv_transfer_params
@@ -724,7 +731,8 @@ class ResponsesRequest(OpenAIBaseModel):
             ),
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,
-            thinking_token_budget=self.thinking_token_budget,
+            thinking_token_budget=thinking_token_budget,
+            repetition_detection=repetition_detection,
             extra_args=extra_args,
             skip_clone=True,  # Created fresh per request, safe to skip clone
             skip_special_tokens=skip_special_tokens,

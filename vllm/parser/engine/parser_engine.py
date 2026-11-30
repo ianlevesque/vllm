@@ -72,6 +72,8 @@ class ToolCallSlot:
         "_name_window",
         "_name_parts_seen",
         "_json_name",
+        "arg_token_id_spans",
+        "_args_length",
     )
 
     def __init__(self) -> None:
@@ -88,6 +90,8 @@ class ToolCallSlot:
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
+        self.arg_token_id_spans: list[tuple[int, int]] | None = None
+        self._args_length = 0
 
     @property
     def args(self) -> str:
@@ -95,7 +99,17 @@ class ToolCallSlot:
             self._args_joined = "".join(self._args_parts)
         return self._args_joined
 
-    def append_args(self, value: str) -> None:
+    def append_args(
+        self, value: str, token_id_spans: tuple[tuple[int, int], ...] = ()
+    ) -> None:
+        if token_id_spans:
+            if self.arg_token_id_spans is None:
+                self.arg_token_id_spans = []
+            self.arg_token_id_spans.extend(
+                (start + self._args_length, end + self._args_length)
+                for start, end in token_id_spans
+            )
+        self._args_length += len(value)
         self._args_parts.append(value)
         self._args_joined = None
 
@@ -263,6 +277,9 @@ class ParserEngine(Parser):
     @skip_reasoning_parsing.setter
     def skip_reasoning_parsing(self, value: bool) -> None:
         self._engine.skip_reasoning_parsing = value
+        if value and self._engine.state == ParserState.REASONING:
+            self._engine.state = ParserState.CONTENT
+            self._reasoning_ended = True
 
     @property
     def reasoning_ended(self) -> bool:
@@ -299,7 +316,9 @@ class ParserEngine(Parser):
         return None
 
     def _reset(self, initial_state: ParserState | None = None) -> None:
-        prompt_closed = initial_state is None and self._prompt_closes_reasoning
+        prompt_closed = initial_state is None and (
+            self._prompt_closes_reasoning or self.skip_reasoning_parsing
+        )
         self._engine.reset(
             initial_state=ParserState.CONTENT if prompt_closed else initial_state
         )
@@ -408,6 +427,7 @@ class ParserEngine(Parser):
         as a closed JSON string.
         """
         last_colon = -1
+        last_comma = -1
         last_key: str | None = None
         pending_key: str | None = None
         in_string = False
@@ -437,27 +457,50 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+            elif c == "," and depth == 1:
+                last_comma = i
         if last_colon < 0:
             return "", False
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
-        if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end], False
-        if string_keys is not None and last_key not in string_keys:
-            return json_str[:end], False
+        if (
+            end >= len(json_str)
+            or json_str[end] != '"'
+            or (string_keys is not None and last_key not in string_keys)
+        ):
+            # The trailing value cannot stream. Stop after the last complete
+            # top-level value rather than after `"key": `: the flush can
+            # drop an unfinished parameter, and a prefix that ends on the
+            # separator then has no valid completion.
+            return (json_str[:last_comma] if last_comma >= 0 else ""), False
 
         escape = False
+        escape_start = -1
+        hex_left = 0
         for i in range(end + 1, len(json_str)):
             c = json_str[i]
+            if hex_left:
+                hex_left -= 1
+                if hex_left == 0:
+                    escape_start = -1
+                continue
             if escape:
                 escape = False
+                if c == "u":
+                    hex_left = 4
+                else:
+                    escape_start = -1
                 continue
             if c == "\\":
                 escape = True
+                escape_start = i
                 continue
             if c == '"':
                 return json_str[:i], True
+        if escape_start >= 0:
+            # Never end on a partial escape: `\u12` has no valid completion.
+            return json_str[:escape_start], True
         return json_str, True
 
     @staticmethod
@@ -914,12 +957,14 @@ class ParserEngine(Parser):
         reasoning_parts: list[str] = []
 
         carried_deferred = self._deferred_content
+        before_first_tool = not self._tool_slots
+        defer_text = bool(carried_deferred) and self._engine._has_composite_ids
         seen_tool_event = False
         suppress = self._suppress_tool_calls
         for event in events:
             match event.type:
                 case EventType.TEXT_CHUNK:
-                    if seen_tool_event:
+                    if seen_tool_event or defer_text:
                         self._deferred_content += event.value
                     else:
                         content_parts.append(event.value)
@@ -949,7 +994,21 @@ class ParserEngine(Parser):
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
 
-        if self._deferred_content and (not seen_tool_event or not tool_call_deltas):
+        if (
+            carried_deferred
+            and before_first_tool
+            and self._tool_slots
+            and not self._drop_ws_only_content_before_tools
+        ):
+            content_parts.insert(0, carried_deferred)
+            self._deferred_content = self._deferred_content[len(carried_deferred) :]
+            carried_deferred = ""
+
+        if self._deferred_content and (
+            not seen_tool_event
+            or not tool_call_deltas
+            or (finished and self._engine._has_composite_ids)
+        ):
             # Deferred content carried in from a previous delta precedes this
             # delta's content; content deferred during this call (text after
             # an unpromoted tool event) follows it.
@@ -969,7 +1028,7 @@ class ParserEngine(Parser):
             if stripped:
                 self._content_has_nonws = True
             elif self._tool_slots:
-                if self._drop_ws_only_content_before_tools:
+                if self._drop_ws_only_content_before_tools or not before_first_tool:
                     content_str = ""
             elif not finished:
                 self._deferred_content = content_str
@@ -1039,7 +1098,7 @@ class ParserEngine(Parser):
         idx = event.tool_index
         slot = self._tool_slots[idx]
         if event.value:
-            slot.append_args(event.value)
+            slot.append_args(event.value, getattr(event, "token_id_spans", ()))
 
         if not slot.name_sent:
             if slot.name:
@@ -1142,6 +1201,10 @@ class ParserEngine(Parser):
             slot.extend_open_value = self._arg_value_extender(slot.args)
             slot.open_value_streams = False
 
+    def _convert_slot_args(self, idx: int, slot, *, partial: bool) -> str:
+        assert self._arg_converter is not None
+        return self._arg_converter(slot.args, partial)
+
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
         converter = self._arg_converter
         if converter is None:
@@ -1164,7 +1227,7 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json = converter(slot.args, True)
+            current_json = self._convert_slot_args(idx, slot, partial=True)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
@@ -1204,7 +1267,7 @@ class ParserEngine(Parser):
 
         slot = self._tool_slots[idx]
         try:
-            final_json = converter(slot.args, False)
+            final_json = self._convert_slot_args(idx, slot, partial=False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
             return None
@@ -1215,11 +1278,63 @@ class ParserEngine(Parser):
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):
             if prev and not final_json.startswith(prev):
-                return None
+                return self._close_streamed_json(slot, prev)
             diff = final_json[len(prev) :]
             slot.streamed_json = final_json
             return diff
+        if prev:
+            return self._close_streamed_json(slot, prev)
         return None
+
+    def _close_streamed_json(self, slot, prev: str) -> str | None:
+        suffix = self._json_prefix_terminator(prev)
+        if not suffix:
+            return None
+        slot.streamed_json = prev + suffix
+        return suffix
+
+    @staticmethod
+    def _json_prefix_terminator(prefix: str) -> str:
+        in_string = False
+        escape = False
+        stack: list[str] = []
+        for c in prefix:
+            if escape:
+                escape = False
+                continue
+            if in_string:
+                if c == "\\":
+                    escape = True
+                elif c == '"':
+                    in_string = False
+                continue
+            if c == '"':
+                in_string = True
+            elif c == "{":
+                stack.append("}")
+            elif c == "[":
+                stack.append("]")
+            elif c in "}]" and stack:
+                stack.pop()
+        suffix = ""
+        if escape:
+            suffix += "\\"
+        if in_string:
+            suffix += '"'
+        else:
+            tail = prefix.rstrip()
+            if tail.endswith(":") or (
+                tail.endswith(",") and stack and stack[-1] == "]"
+            ):
+                suffix += "null"
+        suffix += "".join(reversed(stack))
+        if not suffix:
+            return ""
+        try:
+            json.loads(prefix + suffix)
+        except (json.JSONDecodeError, ValueError):
+            return ""
+        return suffix
 
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
@@ -1238,7 +1353,7 @@ class ParserEngine(Parser):
                 content_parts.append(delta.content)
 
         tool_calls: list[ToolCall] = []
-        for slot in self._tool_slots:
+        for idx, slot in enumerate(self._tool_slots):
             if not slot.name and not slot.args:
                 continue
 
@@ -1251,7 +1366,7 @@ class ParserEngine(Parser):
                 converter = self._arg_converter
                 if converter is not None:
                     try:
-                        args_json = converter(raw_body, False)
+                        args_json = self._convert_slot_args(idx, slot, partial=False)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         logger.debug(
                             "arg converter failed (extract): %s", raw_body[:80]

@@ -15,6 +15,10 @@ from vllm.entrypoints.openai.responses.protocol import (
 )
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.utils.sse_keep_alive import (
+    get_sse_keep_alive_interval,
+    with_sse_keep_alive,
+)
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
     validate_json_request,
@@ -72,8 +76,12 @@ async def create_responses(request: ResponsesRequest, raw_request: Request):
     elif isinstance(generator, ResponsesResponse):
         return JSONResponse(content=generator.model_dump(mode="json", by_alias=True))
 
+    keep_alive_interval = get_sse_keep_alive_interval(raw_request)
     return StreamingResponse(
-        content=_convert_stream_to_sse_events(generator), media_type="text/event-stream"
+        content=with_sse_keep_alive(
+            _convert_stream_to_sse_events(generator), keep_alive_interval
+        ),
+        media_type="text/event-stream",
     )
 
 
@@ -102,8 +110,12 @@ async def retrieve_responses(
         )
     elif isinstance(response, ResponsesResponse):
         return JSONResponse(content=response.model_dump(mode="json", by_alias=True))
+    keep_alive_interval = get_sse_keep_alive_interval(raw_request)
     return StreamingResponse(
-        content=_convert_stream_to_sse_events(response), media_type="text/event-stream"
+        content=with_sse_keep_alive(
+            _convert_stream_to_sse_events(response), keep_alive_interval
+        ),
+        media_type="text/event-stream",
     )
 
 
