@@ -244,6 +244,22 @@ def all_gather_fake(
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
 
 
+def all_to_all_rows(
+    tensor: torch.Tensor, rows: int, world_size: int, group_name: str
+) -> torch.Tensor:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    return group._all_to_all_rows_out_place(tensor, rows)
+
+
+def all_to_all_rows_fake(
+    tensor: torch.Tensor, rows: int, world_size: int, group_name: str
+) -> torch.Tensor:
+    return tensor.new_empty((world_size, rows, *tensor.shape[1:]))
+
+
 def patched_fused_scaled_matmul_reduce_scatter_fake(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -414,6 +430,12 @@ direct_register_custom_op(
     fake_impl=all_gather_fake,
 )
 
+direct_register_custom_op(
+    op_name="all_to_all_rows",
+    op_func=all_to_all_rows,
+    fake_impl=all_to_all_rows_fake,
+)
+
 # TODO: Remove this once the pytorch fix
 # (https://github.com/pytorch/pytorch/pull/165086) gets released,
 # in either 2.9.1 or 2.10
@@ -500,16 +522,21 @@ class GroupCoordinator:
             device_timeout = get_distributed_timeout_or_none()
 
             for ranks in group_ranks:
-                device_group = torch.distributed.new_group(
-                    ranks,
-                    backend=torch_distributed_backend,
-                    timeout=device_timeout,
-                )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
                 with suppress_stdout():
                     cpu_group = torch.distributed.new_group(
                         ranks, backend="gloo", timeout=self.cpu_timeout
+                    )
+                if len(ranks) == 1 and torch_distributed_backend == "nccl":
+                    # Avoid PyTorch 2.16 / NCCL 2.32+ allocating ~390 MiB per
+                    # singleton subgroup whose collectives all short-circuit.
+                    device_group = cpu_group
+                else:
+                    device_group = torch.distributed.new_group(
+                        ranks,
+                        backend=torch_distributed_backend,
+                        timeout=device_timeout,
                     )
                 if self.rank in ranks:
                     self.ranks = ranks
@@ -791,6 +818,25 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_gather(input_, dim)
 
+    def all_to_all_rows(self, input_: torch.Tensor, rows: int) -> torch.Tensor:
+        """Row blocks of ``rows``: block r of the input goes to rank r (the last
+        ranks' blocks short or empty), and the output's [s] holds rank s's block
+        for this rank; rows past this rank's real rows are not written."""
+        if self.world_size == 1:
+            return input_.unsqueeze(0)
+        if self.use_custom_op_call:
+            return torch.ops.vllm.all_to_all_rows(
+                input_, rows, self.world_size, group_name=self.unique_name
+            )
+        return self._all_to_all_rows_out_place(input_, rows)
+
+    def _all_to_all_rows_out_place(
+        self, input_: torch.Tensor, rows: int
+    ) -> torch.Tensor:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_to_all_rows(input_, rows)
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],
@@ -866,6 +912,9 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+        if getattr(self.device_communicator, "owns_broadcast", False):
+            # A collective policy keeps serving off the PyTorch process group.
+            return self.device_communicator.broadcast(input_, src)
         # Broadcast.
         torch.distributed.broadcast(
             input_, src=self.ranks[src], group=self.device_group
@@ -1978,6 +2027,12 @@ def init_distributed_environment(
                 distributed_init_method,
             )
     if not torch.distributed.is_initialized():
+        if (
+            world_size == 1
+            and backend == "nccl"
+            and torch.distributed.is_gloo_available()
+        ):
+            backend = "gloo"
         logger.info(
             "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
             world_size,

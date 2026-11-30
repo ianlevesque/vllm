@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Sized
+from collections.abc import Callable, Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -76,6 +76,11 @@ SHM_READER_RECHECK_INTERVAL_MS = 5000
 # but libzmq still queues an internal command per notification until the socket
 # is polled, so a reader that never goes idle would grow without bound.
 SHM_NOTIFY_POLL_INTERVAL_S = 2.0
+# How long a reader busy-spins via sched_yield() once a wait begins before
+# parking on the notify socket. 2 ms covers sub-millisecond RPC/step jitter
+# without socket-poll overhead while letting idle readers park during longer
+# gaps instead of pinning a CPU core at 100%.
+SHM_SPIN_BUSY_LOOP_S = 0.002
 
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
@@ -141,15 +146,22 @@ class SpinCondition:
         is_reader: bool,
         context: zmq.Context,
         notify_address: str,
-        busy_loop_s: float = 1,
+        busy_loop_s: float = SHM_SPIN_BUSY_LOOP_S,
+        set_parked: Callable[[bool], None] | None = None,
     ):
         self.is_reader = is_reader
+        self._set_parked = set_parked
 
         if is_reader:
             # Time of last shm buffer read
             self.last_read = time.monotonic()
             # Time a busy reader last polled the notify socket
             self.last_notify_poll = self.last_read
+            # Per-wait spin anchor so long compute steps between reads do not
+            # exhaust the 2 ms spin window before the next wait even starts.
+            self._read_epoch = 0
+            self._wait_epoch = -1
+            self.wait_started = self.last_read
 
             # Time to keep busy-looping on the shm buffer before going idle
             self.busy_loop_s = busy_loop_s
@@ -181,7 +193,7 @@ class SpinCondition:
             # Set high water mark to 1 - we don't need to send a massive amount of
             # pings during busy operation. PUB sockets will silently drop subsequent
             # messages after the high water mark is reached.
-            self.local_notify_socket.setsockopt(zmq.SNDHWM, 1)
+            self.local_notify_socket.setsockopt(zmq.SNDHWM, 64)
             self.local_notify_socket.bind(notify_address)
 
             self.last_read = 0
@@ -192,6 +204,7 @@ class SpinCondition:
 
     def record_read(self):
         self.last_read = time.monotonic()
+        self._read_epoch += 1
         if self.last_read - self.last_notify_poll >= SHM_NOTIFY_POLL_INTERVAL_S:
             self.last_notify_poll = self.last_read
             # poll() makes libzmq process the queued commands; a bare recv()
@@ -206,32 +219,65 @@ class SpinCondition:
             logger.debug("Canceling waiting reads on SHM Buffer")
             self.write_cancel_socket.send(b"\x00")
 
-    def wait(self, timeout_ms: int | None = None) -> None:
+    def wait(
+        self,
+        timeout_ms: int | None = None,
+        ready: Callable[[], bool] | None = None,
+    ) -> None:
         """Wait for data on the shared memory buffer.
 
-        Yields the scheduler then returns immediately if it has been less than
-        self.busy_loop_s since the last read.
+        Yields the scheduler then returns immediately while within
+        `self.busy_loop_s` of the last read (or start of the current wait
+        after a long compute gap).
 
-        Otherwise, enters idle mode and awaits a socket ping for at most
-        `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
+        Otherwise, drains any stale notify ping, re-checks `ready` if
+        provided, and enters idle mode awaiting a socket ping for at most
+        `timeout_ms` milliseconds, or indefinitely if `timeout_ms` is None.
         """
         assert self.is_reader, "Only readers can wait"
 
         current_time = time.monotonic()
-        if current_time <= self.last_read + self.busy_loop_s:
+        if self.last_read <= 0:
+            spin_deadline = self.last_read + self.busy_loop_s
+        else:
+            if self._wait_epoch != self._read_epoch:
+                self._wait_epoch = self._read_epoch
+                self.wait_started = current_time
+            spin_deadline = (
+                max(self.last_read, self.wait_started) + self.busy_loop_s
+            )
+        if current_time <= spin_deadline:
             sched_yield()
         else:
-            events = dict(self.poller.poll(timeout=timeout_ms))
+            if self.busy_loop_s > 0:
+                while self.local_notify_socket.poll(timeout=0):
+                    self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
+                self.last_notify_poll = current_time
+            if self._set_parked is not None:
+                self._set_parked(True)
+                # Full barrier orders parked=1 before checking written_flag in
+                # ready(), pairing with enqueue()'s barrier between
+                # written_flag=1 and any_reader_parked() so no wakeup is lost.
+                memory_fence()
+            try:
+                if ready is not None and ready():
+                    return
+                events = dict(self.poller.poll(timeout=timeout_ms))
 
-            if self.read_cancel_socket in events:
-                logger.debug("Poller received cancel event")
-            elif self.local_notify_socket in events:
-                logger.debug("Poller received notify event")
-                # Since zmq.CONFLATE is set, there will only be one notification
-                # to read from the socket
-                self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
-            else:
-                logger.debug("Poller timed out")
+                if self.read_cancel_socket in events:
+                    logger.debug("Poller received cancel event")
+                elif self.local_notify_socket in events:
+                    logger.debug("Poller received notify event")
+                    # Since zmq.CONFLATE is set, there will only be one notification
+                    # to read from the socket
+                    self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
+                    self.last_notify_poll = time.monotonic()
+                else:
+                    logger.debug("Poller timed out")
+            finally:
+                if self._set_parked is not None:
+                    self._set_parked(False)
+                    memory_fence()
 
     def notify(self):
         """Notifies all readers to wake up"""
@@ -338,11 +384,12 @@ class ShmRingBuffer:
         self.metadata_size = 1 + n_reader
         self.max_chunk_bytes = max_chunk_bytes
         self.max_chunks = max_chunks
-        self.total_bytes_of_buffer = (
-            self.max_chunk_bytes + self.metadata_size
-        ) * self.max_chunks
         self.data_offset = 0
         self.metadata_offset = self.max_chunk_bytes * self.max_chunks
+        self.parked_offset = (
+            self.metadata_offset + self.metadata_size * self.max_chunks
+        )
+        self.total_bytes_of_buffer = self.parked_offset + self.n_reader
 
         if name is None:
             # we are creating a buffer
@@ -414,6 +461,17 @@ class ShmRingBuffer:
         assert self.shared_memory.buf is not None, "Buffer has been closed"
         with self.shared_memory.buf[start:end] as buf:
             yield buf
+
+    def set_reader_parked(self, local_reader_rank: int, parked: bool) -> None:
+        assert self.shared_memory.buf is not None, "Buffer has been closed"
+        self.shared_memory.buf[self.parked_offset + local_reader_rank] = (
+            1 if parked else 0
+        )
+
+    def any_reader_parked(self) -> bool:
+        assert self.shared_memory.buf is not None, "Buffer has been closed"
+        start = self.parked_offset
+        return any(self.shared_memory.buf[start : start + self.n_reader])
 
 
 def _rebuild_tensor(buf: Any, shape: tuple[int, ...], dtype_str: str) -> torch.Tensor:
@@ -664,7 +722,12 @@ class MessageQueue:
             self.remote_socket = None
             assert isinstance(handle.local_notify_addr, str)
             self._spin_condition = SpinCondition(
-                is_reader=True, context=context, notify_address=handle.local_notify_addr
+                is_reader=True,
+                context=context,
+                notify_address=handle.local_notify_addr,
+                set_parked=functools.partial(
+                    self.buffer.set_reader_parked, self.local_reader_rank
+                ),
             )
         else:
             self.buffer = None  # type: ignore
@@ -868,7 +931,9 @@ class MessageQueue:
         # for readers, `self.current_idx` is the next block to read
         # if this block is not ready,
         # we need to wait until it is written
-        self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
+        self._spin_condition.wait(
+            timeout_ms=read_timeout.timeout_ms(), ready=check_readable
+        )
 
         if self.shutting_down:
             raise RuntimeError("cancelled")
@@ -1010,7 +1075,8 @@ class MessageQueue:
                         buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
                         buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
 
-            self._spin_condition.notify()
+            if self.buffer.any_reader_parked():
+                self._spin_condition.notify()
 
         if self.n_remote_reader > 0:
             self.remote_socket.send_multipart(all_buffers, copy=False)

@@ -32,6 +32,44 @@ logger = init_logger(__name__)
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
+# PyNCCL communicators shared by groups over the same ranks and device
+# (VLLM_SHARE_PYNCCL_COMMS): key -> [communicator, owners].
+_SHARED_PYNCCL: dict[tuple, list] = {}
+
+
+def _acquire_pynccl(group, device: torch.device):
+    """Return (communicator, share key, created)."""
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    if not envs.VLLM_SHARE_PYNCCL_COMMS or isinstance(group, StatelessProcessGroup):
+        return PyNcclCommunicator(group=group, device=device), None, True
+    import torch.distributed as dist
+
+    key = (tuple(dist.get_process_group_ranks(group)), str(device))
+    entry = _SHARED_PYNCCL.get(key)
+    if entry is not None:
+        entry[1] += 1
+        logger.info("Reusing the PyNCCL communicator of ranks %s", key[0])
+        return entry[0], key, False
+    comm = PyNcclCommunicator(group=group, device=device)
+    _SHARED_PYNCCL[key] = [comm, 1]
+    return comm, key, True
+
+
+def _release_pynccl(comm, key: tuple | None) -> None:
+    if key is None:
+        comm.destroy()
+        return
+    entry = _SHARED_PYNCCL.get(key)
+    if entry is None or entry[0] is not comm:
+        comm.destroy()
+        return
+    entry[1] -= 1
+    if entry[1] == 0:
+        del _SHARED_PYNCCL[key]
+        comm.destroy()
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -104,12 +142,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
 
         self.pynccl_comm: PyNcclCommunicator | None = None
+        self._pynccl_share_key: tuple | None = None
         if self.world_size > 1:
-            self.pynccl_comm = PyNcclCommunicator(
-                group=self.cpu_group if tcp_store_group is None else tcp_store_group,
-                device=self.device,
+            self.pynccl_comm, self._pynccl_share_key, created = _acquire_pynccl(
+                self.cpu_group if tcp_store_group is None else tcp_store_group,
+                self.device,
             )
-            if is_symmetric_memory_enabled():
+            if created and is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
         self.ca_comm: CustomAllreduce | None = None
@@ -120,6 +159,37 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
+        self.roce_ar_comm = None
+        self._roce_policy = False
+        if (
+            self.world_size > 1
+            and use_custom_allreduce
+            and current_platform.is_cuda()
+            and not current_platform.is_rocm()
+        ):
+            try:
+                from sparknet.integration.vllm import SparknetOneShotAllReduce
+                from vllm.distributed.parallel_state import in_the_same_node_as
+
+                roce_comm = SparknetOneShotAllReduce(
+                    group=self.cpu_group,
+                    device_group=self.device_group,
+                    device=self.device,
+                    global_ranks=self.ranks,
+                    nccl_available=(
+                        self.pynccl_comm is not None and not self.pynccl_comm.disabled
+                    ),
+                    in_the_same_node=in_the_same_node_as(self.cpu_group, source_rank=0),
+                )
+                if not roce_comm.disabled:
+                    self.roce_ar_comm = roce_comm
+                    self._roce_policy = True
+                    use_torch_symm_mem = self.use_torch_symm_mem = False
+                    self.use_flashinfer_allreduce = False
+                    self.use_flashinfer_pcie_ipc_allreduce = False
+                    self.use_aiter_allreduce = False
+            except ImportError:
+                pass
 
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
         config = get_current_vllm_config_or_none()
@@ -386,7 +456,65 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    @property
+    def all_reduce_capacity_bytes(self) -> int:
+        comm = getattr(self, "roce_ar_comm", None)
+        return int(getattr(comm, "all_reduce_capacity_bytes", 0)) if comm is not None else 0
+
+    @property
+    def rank_order_reduce_scatter(self) -> bool:
+        return self._roce_policy
+
+    @property
+    def owns_broadcast(self) -> bool:
+        return self._roce_policy
+
+    def roce_failure(self) -> str | None:
+        if self._roce_policy and self.roce_ar_comm is not None:
+            return self.roce_ar_comm.failure()
+        return None
+
+    def _require_roce_policy(self) -> None:
+        if not self._roce_policy:
+            return
+        if self.roce_ar_comm is None or self.roce_ar_comm.disabled:
+            raise RuntimeError("SparkNet RoCE policy lost its RoCE communicator")
+        if self.pynccl_comm is None or self.pynccl_comm.disabled:
+            raise RuntimeError("SparkNet RoCE policy lost its PyNCCL communicator")
+
+    def _broadcast_one_shot(self, tensor: torch.Tensor, src: int) -> torch.Tensor:
+        flat = tensor.view(-1)
+        if not self.roce_ar_comm.should_all_gather(flat, 0):
+            raise RuntimeError(
+                f"SparkNet RoCE one-shot broadcast cannot take {tuple(tensor.shape)} {tensor.dtype}"
+            )
+        gathered = self.roce_ar_comm.all_gather(flat, 0)
+        if self.rank_in_group != src:
+            flat.copy_(gathered.view(self.world_size, -1)[src])
+        return tensor
+
     def all_reduce(self, input_):
+        self._require_roce_policy()
+        roce_comm = self.roce_ar_comm
+        if (
+            roce_comm is not None
+            and not roce_comm.disabled
+            and roce_comm.should_custom_ar(input_)
+        ):
+            out = roce_comm.custom_all_reduce(input_)
+            if out is None:
+                raise RuntimeError("SparkNet RoCE all-reduce returned None")
+            return out
+        if self._roce_policy:
+            from spark_ds41.tilelang.collectives import all_reduce_rank_order
+
+            return all_reduce_rank_order(
+                self.pynccl_comm,
+                input_,
+                self.rank_in_group,
+                self.world_size,
+                roce_comm=roce_comm,
+            )
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -485,6 +613,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return ca_comm.custom_reduce_scatter(input_.contiguous())
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        self._require_roce_policy()
+        roce_comm = self.roce_ar_comm
+        if (
+            roce_comm is not None
+            and not roce_comm.disabled
+            and roce_comm.should_all_gather(input_, dim)
+        ):
+            return roce_comm.all_gather(input_, dim)
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
         # enabled (mirrors reduce_scatter); otherwise fall back to the
         # PyNccl/base-class all-gather. Sequence parallelism's
@@ -515,6 +651,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output_size, dtype=input_.dtype, device=input_.device
         )
         pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        if dim > 0 and dim == input_.dim() - 1:
+            from spark_ds41.tilelang.collectives import concat_rank_shards
+
+            concatenated = concat_rank_shards(
+                output_tensor, self.world_size, tuple(input_size)
+            )
+            if concatenated is not None:
+                return concatenated
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -550,6 +694,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
+        self._require_roce_policy()
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -559,6 +704,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # Convert negative dim to positive.
             dim += input_.dim()
 
+        roce_ar_comm = self.roce_ar_comm
+        should_rs = getattr(roce_ar_comm, "should_reduce_scatter", None)
+        rs = getattr(roce_ar_comm, "reduce_scatter", None)
+        if (
+            roce_ar_comm is not None
+            and not roce_ar_comm.disabled
+            and should_rs is not None
+            and should_rs(input_, dim)
+        ):
+            assert rs is not None
+            return rs(input_, dim)
+
         # Note: This will produce an incorrect answer if we don't make
         # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
         input_tensor = input_.movedim(0, dim).contiguous()
@@ -567,7 +724,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
-        if (
+        if self._roce_policy:
+            from spark_ds41.tilelang.collectives import reduce_scatter_rank_order
+
+            output = reduce_scatter_rank_order(
+                pynccl_comm, input_tensor, self.rank_in_group, world_size
+            )
+        elif (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_rocm()
             and input_.is_floating_point()
@@ -851,8 +1014,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
         """Broadcast a tensor from source rank to all ranks."""
+        self._require_roce_policy()
         if self.world_size == 1:
             return tensor
+        if self._roce_policy:
+            return self._broadcast_one_shot(tensor, src)
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
@@ -863,7 +1029,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def destroy(self):
         if self.pynccl_comm is not None:
-            self.pynccl_comm.destroy()
+            _release_pynccl(self.pynccl_comm, getattr(self, "_pynccl_share_key", None))
             self.pynccl_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
@@ -1139,8 +1305,69 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def batch_isend_irecv(self, p2p_ops: list):
+        self._require_roce_policy()
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.batch_isend_irecv(p2p_ops)
         else:
             raise ValueError("No PyNCCL communicator found")
+
+    def gather(
+        self, input_: torch.Tensor, dst: int = 0, dim: int = -1
+    ) -> torch.Tensor | None:
+        if self._roce_policy:
+            raise RuntimeError("RoCEnante policy has no gather")
+        return super().gather(input_, dst=dst, dim=dim)
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self._roce_policy:
+            raise RuntimeError("RoCEnante policy has no all_to_all_single")
+        return super().all_to_all_single(
+            input_,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+        )
+
+    def all_reduce_in_place(self, input_: torch.Tensor) -> torch.Tensor:
+        """Use NCCL's aliasing contract for a caller-donated intermediate."""
+        if self._roce_policy:
+            # The policy reduces with the one-shot runtime or the rank-order
+            # exchange. NCCL's in-place ring adds in another order, and no model
+            # served on this policy reduces in place.
+            raise RuntimeError("RoCEnante policy has no in-place all-reduce")
+        pynccl_comm = self.pynccl_comm
+        if (
+            pynccl_comm is None
+            or pynccl_comm.disabled
+            or pynccl_comm.all_reduce(input_, out_tensor=input_) is None
+        ):
+            torch.distributed.all_reduce(input_, group=self.device_group)
+        return input_
+
+    def all_to_all_rows(self, input_: torch.Tensor, rows: int) -> torch.Tensor:
+        """Row blocks of ``rows``: block r goes to rank r; the output's [s] holds
+        rank s's block (rows past this rank's real rows unwritten)."""
+        self._require_roce_policy()
+        roce_ar_comm = self.roce_ar_comm
+        should_a2a = getattr(roce_ar_comm, "should_all_to_all_rows", None)
+        a2a = getattr(roce_ar_comm, "all_to_all_rows", None)
+        if (
+            roce_ar_comm is not None
+            and not roce_ar_comm.disabled
+            and should_a2a is not None
+            and should_a2a(input_, rows)
+        ):
+            assert a2a is not None
+            return a2a(input_, rows)
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            raise RuntimeError("all_to_all_rows needs the PyNCCL communicator")
+        input_ = input_.contiguous()
+        output = input_.new_empty((self.world_size, rows, *input_.shape[1:]))
+        pynccl_comm.all_to_all_rows(output, input_, rows)
+        return output
