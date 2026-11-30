@@ -41,3 +41,10 @@ def broadcast_tensor_dict(
     if not torch.distributed.is_initialized():
         return tensor_dict
     return get_tp_group().broadcast_tensor_dict(tensor_dict, src)
+
+
+def tensor_model_parallel_all_to_all_rows(
+    input_: torch.Tensor, rows: int
+) -> torch.Tensor:
+    """All-to-all row blocks of ``rows`` across the tensor model parallel group."""
+    return get_tp_group().all_to_all_rows(input_, rows)
