@@ -355,8 +355,14 @@ class LogprobsProcessor:
         packed_logprobs: LogprobsLists | None = None,
         output_idx: int = 0,
     ) -> None:
-        if packed_logprobs is not None and self.num_logprobs is not None:
+        sample_logprobs = output.new_logprobs
+        if (
+            sample_logprobs is None
+            and packed_logprobs is not None
+            and self.num_logprobs is not None
+        ):
             sample_logprobs = packed_logprobs.slice_request(output_idx)
+        if sample_logprobs is not None and self.num_logprobs is not None:
             num_tokens = len(output.new_token_ids)
             if len(sample_logprobs.logprobs) > num_tokens:
                 # Drop the rows of tokens trimmed at a stop string.

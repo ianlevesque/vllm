@@ -285,6 +285,10 @@ class SchedulerInterface(ABC):
         """Apply every rank's `collect_dp_state` result, in rank order, from a
         DP state sync. `all_idle` is True when no rank has unfinished work."""
 
+    def continues_prefill(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a scheduled step carries a non-final prompt chunk."""
+        return False
+
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None
 

@@ -355,6 +355,7 @@ class StructuredOutputManager:
         requests: dict[str, "Request"],
         structured_output_request_ids: list[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
+        draft_zero_req_ids: set[str] | None = None,
     ) -> "npt.NDArray[np.int32] | None":
         # Prepare the structured output bitmask for this batch.
         if not structured_output_request_ids:
@@ -362,6 +363,13 @@ class StructuredOutputManager:
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
         max_num_spec_tokens = self.vllm_config.num_speculative_tokens
+        spec_config = self.vllm_config.speculative_config
+        if spec_config is not None and getattr(
+            spec_config, "num_verification_tokens", None
+        ):
+            max_num_spec_tokens = max(
+                max_num_spec_tokens, spec_config.num_verification_tokens
+            )
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
 
@@ -387,6 +395,7 @@ class StructuredOutputManager:
         if (
             len(structured_output_request_ids) > self.fill_bitmask_parallel_threshold
             and max_num_spec_tokens == 0
+            and not draft_zero_req_ids
         ):
             promises = []
             batch = []
@@ -447,18 +456,36 @@ class StructuredOutputManager:
                     else req_tokens
                 )
 
+                draft_zero = draft_zero_req_ids is not None and (
+                    req_id in draft_zero_req_ids
+                )
                 state_advancements = 0
                 padding_or_grammar_invalid = False
+                row_offset = 0
                 for i, token in enumerate(tokens_to_mask):
+                    emit_row = (i > 0 or not draft_zero) and row_offset < mask_stride
                     if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+                        if emit_row:
+                            self._fill_bitmasks(
+                                ((grammar, base_index + row_offset, False, ()),)
+                            )
+                            row_offset += 1
                         continue
 
                     apply_bitmask = i >= constraint_start
                     row_masked = masked_ids if i < constraint_start else ()
-                    self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
-                    )
+                    if emit_row:
+                        self._fill_bitmasks(
+                            (
+                                (
+                                    grammar,
+                                    base_index + row_offset,
+                                    apply_bitmask,
+                                    row_masked,
+                                ),
+                            )
+                        )
+                        row_offset += 1
                     if token == -1:
                         padding_or_grammar_invalid = True
                     elif i >= grammar_start:
@@ -468,6 +495,11 @@ class StructuredOutputManager:
                             state_advancements += 1
                         else:
                             padding_or_grammar_invalid = True
+                while row_offset < mask_stride:
+                    self._fill_bitmasks(
+                        ((grammar, base_index + row_offset, False, ()),)
+                    )
+                    row_offset += 1
 
                 if state_advancements > 0:
                     grammar.rollback(state_advancements)

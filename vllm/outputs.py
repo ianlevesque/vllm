@@ -98,6 +98,7 @@ class CompletionOutput:
     lora_request: LoRARequest | None = None
     sampling_mask: SamplingMask | None = None
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+    sink_metrics: Any = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
 

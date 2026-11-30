@@ -20,6 +20,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import (
     PrefillStats,
+    RequestSinkMetrics,
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
@@ -351,6 +352,13 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+
+    # Attention-sink events attached on final output when detector is on.
+    sink_metrics: RequestSinkMetrics | None = None
+
+    # Per-request sample logprobs used only when sink_rejection synthesizes rows
+    # outside ModelRunnerOutput.logprobs; None on the normal packed_logprobs path.
+    new_logprobs: LogprobsLists | None = None
 
     @property
     def finished(self) -> bool:

@@ -279,9 +279,16 @@ class SpecDecodingProm:
         self.counter_spec_decode_num_verified_tokens_per_pos: dict[
             int, list[prometheus_client.Counter]
         ] = {}
+        self.counter_spec_decode_num_draft_tokens_per_pos: dict[
+            int, list[prometheus_client.Counter]
+        ] = {}
         if not is_diffusion:
             assert speculative_config is not None
-            num_spec_tokens = speculative_config.num_speculative_tokens
+            num_spec_tokens = getattr(
+                speculative_config,
+                "num_verification_tokens",
+                speculative_config.num_speculative_tokens,
+            )
             pos_labelnames = labelnames + ["position"]
             accepted_counter = self._counter_cls(
                 name="vllm:spec_decode_num_accepted_tokens_per_pos",
@@ -303,6 +310,16 @@ class SpecDecodingProm:
                     verified_counter, per_engine_labelvalues, num_spec_tokens
                 )
             )
+            draft_pos_counter = self._counter_cls(
+                name="vllm:spec_decode_num_draft_tokens_per_pos",
+                documentation="Verified draft tokens per draft position.",
+                labelnames=pos_labelnames,
+            )
+            self.counter_spec_decode_num_draft_tokens_per_pos = (
+                create_metric_per_engine_and_pos(
+                    draft_pos_counter, per_engine_labelvalues, num_spec_tokens
+                )
+            )
 
     def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):
         if not self.spec_decoding_enabled:
@@ -322,6 +339,10 @@ class SpecDecodingProm:
             )
         for pos, counter in enumerate(
             self.counter_spec_decode_num_verified_tokens_per_pos.get(engine_idx, [])
+        ):
+            counter.inc(spec_decoding_stats.num_verified_tokens_per_pos[pos])
+        for pos, counter in enumerate(
+            self.counter_spec_decode_num_draft_tokens_per_pos.get(engine_idx, [])
         ):
             counter.inc(spec_decoding_stats.num_verified_tokens_per_pos[pos])
         for pos, counter in enumerate(

@@ -138,3 +138,17 @@ def check_stop(request: Request, max_model_len: int) -> bool:
         return True
 
     return False
+
+
+def stops_on_next_token(
+    request: Request, token_id: int, max_model_len: int
+) -> bool:
+    """Whether appending ``token_id`` as the next output token stops ``request``."""
+    sampling_params = request.sampling_params
+    assert sampling_params is not None
+    return (
+        token_id == sampling_params.eos_token_id
+        or token_id in sampling_params.stop_token_ids_set
+        or request.num_tokens + 1 >= max_model_len
+        or request.num_output_tokens + 1 >= request.max_tokens
+    )
