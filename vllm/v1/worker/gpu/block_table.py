@@ -15,6 +15,24 @@ from vllm.v1.worker.gpu.buffer_utils import (
 )
 
 
+def slot_mapping_mode(layer_spec) -> tuple[bool, bool]:
+    """Return whether the worker computes slot mappings for a group with this
+    layer spec or layer config, and whether the group is a per-request ring."""
+    from vllm.v1 import kv_cache_interface
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+    manager_cls = getattr(layer_spec, "manager_cls", None)
+    if manager_cls is not None:
+        return (
+            bool(manager_cls.uses_slot_mapping),
+            issubclass(manager_cls, CircularBufferManager),
+        )
+    circular_spec_cls = getattr(kv_cache_interface, "CircularBufferSpec", ())
+    uses_slots = getattr(layer_spec, "uses_slot_mapping", True)
+    is_ring = isinstance(layer_spec, circular_spec_cls)
+    return bool(uses_slots), is_ring
+
+
 def make_slot_mappings(
     num_groups: int, num_tokens: int, device: torch.device
 ) -> torch.Tensor:
@@ -46,6 +64,7 @@ class BlockTables:
         cp_rank: int = 0,
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
+        slot_mapping_circular: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
     ):
@@ -64,10 +83,17 @@ class BlockTables:
             slot_mapping_enabled = [True] * self.num_kv_cache_groups
         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
         self._slot_mapping_enabled = slot_mapping_enabled
+        if slot_mapping_circular is None:
+            slot_mapping_circular = [False] * self.num_kv_cache_groups
+        assert len(slot_mapping_circular) == self.num_kv_cache_groups
+        self._slot_mapping_circular = slot_mapping_circular
         if dcp_sharded is None:
             dcp_sharded = [True] * self.num_kv_cache_groups
         assert len(dcp_sharded) == self.num_kv_cache_groups
-        self.dcp_sharded = torch.tensor(dcp_sharded, dtype=torch.bool, device=device)
+        self._dcp_sharded = list(dcp_sharded)
+        self.dcp_sharded = torch.tensor(
+            self._dcp_sharded, dtype=torch.bool, device=device
+        )
         # Per group, how many tokens below a request's first scheduled position
         # attention can still read; 0 disables it for the group. Under context
         # parallelism a block-table column does not map to a contiguous token
@@ -106,6 +132,7 @@ class BlockTables:
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
+        self._dirty = False
 
         self.init_block_table_layout_tensors()
 
@@ -130,10 +157,17 @@ class BlockTables:
         self.slot_mapping_enabled = torch.tensor(
             self._slot_mapping_enabled, dtype=torch.bool, device=self.device
         )
+        self.slot_mapping_circular = torch.tensor(
+            self._slot_mapping_circular, dtype=torch.bool, device=self.device
+        )
+        self.dcp_sharded = torch.tensor(
+            self._dcp_sharded, dtype=torch.bool, device=self.device
+        )
         self.sliding_window_reach = torch.tensor(
             self._sliding_window_reach, dtype=torch.int32, device=self.device
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
+        self._gather_chunks: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def append_block_ids(
         self,
@@ -142,8 +176,10 @@ class BlockTables:
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):
-            start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
+            if not overwrite and not block_ids:
+                continue
+            start = self.num_blocks.np[i, req_index] if not overwrite else 0
             if self.redirect_writes_to_null_block:
                 block_ids = [0] * len(block_ids)
             end = start + len(block_ids)
@@ -155,10 +191,16 @@ class BlockTables:
                 )
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
+            self._dirty = True
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:
             return
+        if not self._dirty and not any(
+            t._staged_write_indices for t in self.block_tables
+        ):
+            return
+        self._dirty = False
         if self.num_kv_cache_groups == 1:
             # Single group: write directly, skipping the per-write group lookup.
             self.block_tables[0].apply_write()
@@ -206,6 +248,26 @@ class BlockTables:
         else:
             assert out_ptrs is not None
             assert len(out) == self.num_kv_cache_groups
+        if not mask_sliding_window:
+            from spark_ds41 import use_tilelang_runner_kernels
+
+            if use_tilelang_runner_kernels():
+                from spark_ds41.sampling import tilelang_inputs
+
+                if self._gather_chunks is None:
+                    self._gather_chunks = tilelang_inputs.gather_chunks(
+                        [b.gpu.shape[1] for b in self.block_tables], self.device
+                    )
+                tilelang_inputs.gather_block_tables(
+                    idx_mapping,
+                    self.block_table_ptrs,
+                    out_ptrs,
+                    self.block_table_strides,
+                    self.num_blocks.gpu,
+                    self._gather_chunks,
+                    num_rows,
+                )
+                return tuple(bt[:num_reqs_padded] for bt in out)
         # Also clear rows left by a larger batch in the shared buffer.
         _gather_block_tables_kernel[(self.num_kv_cache_groups, num_rows)](
             idx_mapping,
@@ -257,6 +319,28 @@ class BlockTables:
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        if use_tilelang_runner_kernels():
+            from spark_ds41.sampling import tilelang_inputs
+
+            tilelang_inputs.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.num_blocks.gpu,
+                self.block_sizes_tensor,
+                self.slot_mapping_enabled,
+                self.slot_mapping_circular,
+                self.dcp_sharded,
+                slot_mappings,
+                self.cp_rank,
+                self.cp_size,
+                self.cp_interleave,
+            )
+            return slot_mappings[:, :num_tokens_padded]
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
             idx_mapping,
@@ -264,8 +348,11 @@ class BlockTables:
             positions,
             self.block_table_ptrs,
             self.block_table_strides,
+            self.num_blocks.gpu,
+            self.num_blocks.gpu.stride(0),
             self.block_sizes_tensor,
             self.slot_mapping_enabled,
+            self.slot_mapping_circular,
             self.dcp_sharded,
             slot_mappings,
             slot_mappings.stride(0),
@@ -356,8 +443,11 @@ def _compute_slot_mappings_kernel(
     pos,  # [num_tokens]
     block_table_ptrs,  # [num_kv_cache_groups]
     block_table_strides,  # [num_kv_cache_groups]
+    num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    num_blocks_stride,
     block_sizes,  # [num_kv_cache_groups]
     slot_mapping_enabled,  # [num_kv_cache_groups]
+    slot_mapping_circular,  # [num_kv_cache_groups]
     dcp_sharded,  # [num_kv_cache_groups]
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
@@ -387,13 +477,19 @@ def _compute_slot_mappings_kernel(
     block_table_stride = tl.load(block_table_strides + group_id)
     kv_block_size = tl.load(block_sizes + group_id)
     mapping_enabled = tl.load(slot_mapping_enabled + group_id)
+    mapping_circular = tl.load(slot_mapping_circular + group_id)
     if CP_SIZE != 1:
-        sharded = tl.load(dcp_sharded + group_id)
+        sharded = tl.load(dcp_sharded + group_id) & (~mapping_circular)
 
     req_state_idx = tl.load(idx_mapping + batch_idx)
     # idx_mapping == -1 marks a dummy (or CUDA-graph padding) request that owns
     # no blocks: never read its block-table row and emit PAD for its tokens.
     is_real_req = req_state_idx >= 0
+    req_num_blocks = tl.load(
+        num_blocks_ptr + group_id * num_blocks_stride + req_state_idx,
+        mask=is_real_req,
+        other=0,
+    )
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
@@ -417,16 +513,30 @@ def _compute_slot_mappings_kernel(
             local_positions = tl.where(sharded, local_positions, positions)
             is_local = ~sharded | is_local
 
-        block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)
+        block_indices = tl.where(
+            mapping_enabled & (~mapping_circular), local_positions // kv_block_size, 0
+        )
+        in_bounds = block_indices < req_num_blocks
         block_offsets = local_positions % kv_block_size
         block_numbers = tl.load(
             block_table_ptr + req_state_idx * block_table_stride + block_indices,
-            mask=is_local & is_real_req,
+            mask=is_local & is_real_req & in_bounds,
             other=0,
         )
+        valid_slot = in_bounds & ((~mapping_circular) | (block_numbers != 0))
         slot_ids = block_numbers * kv_block_size + block_offsets
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
 
-        slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
+        slot_ids = tl.where(
+            mapping_enabled & is_real_req & valid_slot, slot_ids, PAD_ID
+        )
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
+
+
+def declare_block_table_kernels(*, cp_size: int, cp_interleave: int) -> None:
+    from spark_ds41.sampling import tilelang_inputs
+
+    tilelang_inputs.declare(
+        lambda: tilelang_inputs.block_table_calls(cp_size, cp_interleave)
+    )

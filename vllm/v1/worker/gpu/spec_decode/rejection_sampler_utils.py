@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
+
 import torch
+
+from spark_ds41.sampling.tilelang_rejection import (
+    register_block_verification,
+    verify_and_resample,
+)
+from spark_ds41.sampling.tilelang_resampled import (
+    insert_resampled,
+    register_insert,
+)
 
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -1158,11 +1169,17 @@ def rejection_sample(
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
+    dead_row_cut: torch.Tensor | None = None,
+    kernel_steps: int | None = None,
+    apply_temperature: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     draft_logits = None
     draft_logits_row_mapping = None
-    if draft_logits_cache is not None:
+    if isinstance(draft_logits_cache, torch.Tensor):
+        draft_logits = draft_logits_cache
+        draft_logits_row_mapping = None
+    elif draft_logits_cache is not None:
         draft_logits = draft_logits_cache.values
         draft_logits_row_mapping = draft_logits_cache.row_mapping
     assert draft_logits is None or (
@@ -1174,6 +1191,48 @@ def rejection_sample(
     watermark = contexts is not None
     assert watermark == (watermarking is not None) == (watermark_key is not None), (
         "contexts, watermarking and watermark_key must be set together."
+    )
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if (
+        use_tilelang_runner_kernels()
+        and draft_logits is None
+        and use_block_verification
+        and synthetic_conditional_rates is None
+        and not watermark
+        and not use_fp64
+        and fly_window_size == 0
+    ):
+        sampled, num_sampled, resampled_local_argmax, resampled_local_max = (
+            verify_and_resample(
+                target_logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                seed,
+                num_speculative_steps,
+                dead_row_cut,
+                kernel_steps,
+                apply_temperature,
+            )
+        )
+        insert_resampled(
+            sampled,
+            num_sampled,
+            resampled_local_argmax,
+            resampled_local_max,
+            cu_num_logits,
+            expanded_idx_mapping,
+            temperature,
+        )
+        return sampled, num_sampled
+    assert dead_row_cut is None or not use_block_verification, (
+        "Block verification with dead rows runs as the TileLang kernels only: "
+        "one-hot drafts, FP32 draws, no watermark."
     )
     assert watermarking_skip_mask is None or watermark, (
         "watermarking_skip_mask requires watermarking."
@@ -1448,21 +1507,43 @@ def rejection_sample(
     )
 
     # Insert the resampled tokens into the output sampled.
-    _insert_resampled_kernel[(num_reqs,)](
+    insert_resampled(
         sampled,
-        sampled.stride(0),
         num_sampled,
         resampled_local_argmax,
-        resampled_local_argmax.stride(0),
         resampled_local_max,
-        resampled_local_max.stride(0),
-        resample_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,
         temperature,
-        PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
-        # The kernel reads and updates num_sampled in place. Multiple warps can
-        # observe the increment before loading the original resampling index.
-        num_warps=1,
+        dead_row_cut,
     )
     return sampled, num_sampled
+
+
+_RESAMPLE_BLOCK_SIZE = 1024
+
+
+def register_rejection_sample_warmups(
+    *,
+    logits: Sequence[tuple[torch.dtype, int]],
+    vocab_size: int,
+    num_speculative_steps: int,
+    synthetic_mode: bool,
+    use_block_verification: bool,
+    use_fp64: bool,
+    dead_rows: bool = False,
+) -> None:
+    if use_block_verification and not synthetic_mode and not use_fp64:
+        register_block_verification(
+            [logits_dtype for logits_dtype, _ in logits],
+            vocab_size,
+            num_speculative_steps,
+            dead_rows,
+            logits_strides=logits,
+        )
+    register_insert(
+        triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE),
+        use_fp64,
+        num_speculative_steps + 1,
+        limits=(False, True) if dead_rows and not use_block_verification else (False,),
+    )

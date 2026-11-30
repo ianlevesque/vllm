@@ -50,9 +50,16 @@ class _PendingCopy:
 
 
 class DraftTokensHandler:
-    def __init__(self, device: torch.device | None = None):
+    def __init__(
+        self,
+        device: torch.device | None = None,
+        track_consumed_drafts: bool = False,
+    ):
         self.device = device
+        self.track_consumed_drafts = track_consumed_drafts
         self.copy_stream = new_d2h_stream(device)
+        self._consumed: torch.Tensor | None = None
+        self._consumed_copy_event: torch.Event | None = None
 
         # Latest drafts per live request: a row view into an async-copied
         # pinned array with its copy's event (synced in get_draft_tokens), or
@@ -74,6 +81,8 @@ class DraftTokensHandler:
     def set_draft_tokens(
         self, input_batch: InputBatch, draft_tokens: torch.Tensor
     ) -> None:
+        if self.track_consumed_drafts:
+            return
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch. Record draft token widths only.
@@ -95,6 +104,55 @@ class DraftTokensHandler:
             # memory before the async copy executes.
             draft_tokens.record_stream(self.copy_stream)
             copy_event.record()
+
+        copy = _PendingCopy(copy_event)
+        for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
+            self._draft_tokens_by_req[req_id] = (row, copy)
+
+    def set_consumed_draft_tokens(
+        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+    ) -> None:
+        """Record the drafts that this step's inputs were built from."""
+        if not self.track_consumed_drafts:
+            return
+        self._draft_tokens_by_req.clear()
+        num_drafts = input_batch.num_draft_tokens_per_req
+        if num_drafts is None or not input_batch.has_structured_output_reqs:
+            for req_id in input_batch.req_ids:
+                self._draft_tokens_by_req[req_id] = 0
+            return
+        from spark_ds41.sampling import tilelang_inputs
+
+        num_reqs = input_batch.idx_mapping.shape[0]
+        width = min(int(num_drafts.max()), draft_tokens.shape[1])
+        if width <= 0:
+            for req_id in input_batch.req_ids:
+                self._draft_tokens_by_req[req_id] = 0
+            return
+        consumed = self._consumed
+        if (
+            consumed is None
+            or consumed.dtype != draft_tokens.dtype
+            or consumed.numel() < num_reqs * width
+        ):
+            consumed = self._consumed = torch.empty(
+                max(draft_tokens.numel(), num_reqs * width),
+                dtype=draft_tokens.dtype,
+                device=draft_tokens.device,
+            )
+        rows = consumed[: num_reqs * width].view(num_reqs, width)
+        current_stream = torch.accelerator.current_stream(self.device)
+        if self._consumed_copy_event is not None:
+            current_stream.wait_event(self._consumed_copy_event)
+        tilelang_inputs.gather_rows(input_batch.idx_mapping, draft_tokens, rows)
+
+        copy_event = torch.Event(blocking=True)
+        self.copy_stream.wait_stream(current_stream)
+        with stream(self.copy_stream, current_stream):
+            draft_tokens_np = async_copy_to_np(rows)
+            rows.record_stream(self.copy_stream)
+            copy_event.record()
+        self._consumed_copy_event = copy_event
 
         copy = _PendingCopy(copy_event)
         for req_id, row in zip(input_batch.req_ids, draft_tokens_np):

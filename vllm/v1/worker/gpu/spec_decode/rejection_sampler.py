@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    register_rejection_sample_warmups,
     rejection_sample,
 )
 
@@ -162,7 +163,9 @@ class RejectionSampler:
         self.watermark_key = watermark_key
         if watermark_key is not None:
             assert isinstance(sampler, GPUWatermarkSampler)
-        self.num_speculative_steps = spec_config.num_speculative_tokens
+        self.sink = None
+        self.num_speculative_steps = spec_config.num_verification_tokens
+        self.num_draft_steps = spec_config.num_speculative_tokens
         self.enable_adaptive_verification = spec_config.enable_adaptive_verification
         rejection_sample_method = spec_config.rejection_sample_method
         self.use_block_verification: bool = False
@@ -204,17 +207,29 @@ class RejectionSampler:
 
         num_reqs = cu_num_logits.shape[0] - 1
         num_logits = logits.shape[0]
-        flat_sampled = torch.zeros(
-            num_logits, dtype=sampled.dtype, device=sampled.device
-        )
-        _flatten_sampled_kernel[(num_reqs,)](
-            flat_sampled,
-            sampled,
-            sampled.stride(0),
-            num_sampled,
-            cu_num_logits,
-            num_warps=1,
-        )
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        if sampled.is_cuda and use_tilelang_runner_kernels():
+            from spark_ds41.sampling import tilelang_inputs
+
+            flat_sampled = tilelang_inputs.flatten_sampled(
+                sampled,
+                num_sampled,
+                cu_num_logits,
+                num_logits,
+            )
+        else:
+            flat_sampled = torch.zeros(
+                num_logits, dtype=sampled.dtype, device=sampled.device
+            )
+            _flatten_sampled_kernel[(num_reqs,)](
+                flat_sampled,
+                sampled,
+                sampled.stride(0),
+                num_sampled,
+                cu_num_logits,
+                num_warps=1,
+            )
         expanded_logits = num_logits != num_reqs
         cu_num_generated_tokens: list[int] | torch.Tensor | None = None
         if expanded_logits:
@@ -259,6 +274,30 @@ class RejectionSampler:
             "watermarking_skip_mask": watermarking_skip_mask,
             "watermark_key": self.watermark_key,
         }
+
+    def register_warmups(
+        self,
+        logits: list[tuple[torch.dtype, int]],
+        vocab_size: int,
+        num_speculative_steps: int,
+        *,
+        dead_rows: bool = False,
+    ) -> None:
+        if getattr(self, "watermark_key", None) is not None:
+            return
+        register_rejection_sample_warmups(
+            logits=logits,
+            vocab_size=vocab_size,
+            num_speculative_steps=num_speculative_steps,
+            synthetic_mode=getattr(self, "synthetic_conditional_rates", None) is not None,
+            use_block_verification=getattr(self, "use_block_verification", False),
+            use_fp64=getattr(self.sampler, "use_fp64_gumbel", False),
+            dead_rows=dead_rows,
+        )
+        from spark_ds41.sampling import tilelang_inputs
+        tilelang_inputs.declare(tilelang_inputs.flatten_sampled_calls)
+        if dead_rows and self.use_block_verification:
+            tilelang_inputs.declare(tilelang_inputs.mask_dead_rows_calls)
 
     def _verify(
         self,

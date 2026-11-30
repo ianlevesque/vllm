@@ -29,6 +29,12 @@ def _num_nans_kernel(
 
 
 def get_num_nans(logits: torch.Tensor) -> torch.Tensor:
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if logits.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_auxiliary
+
+        return tilelang_auxiliary.count_nans(logits)
     num_reqs, vocab_size = logits.shape
     BLOCK_SIZE = 8192
     num_nans = torch.empty(num_reqs, dtype=torch.int32, device=logits.device)

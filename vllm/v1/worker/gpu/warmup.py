@@ -94,7 +94,11 @@ def _warmup_block_counter(
     num_lookahead_tokens = vllm_config.num_lookahead_tokens
     max_model_len = model_runner.max_model_len
     max_encoder_len = getattr(model_runner.model_state, "max_encoder_len", 0)
-    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+    dcp_world_size = getattr(
+        getattr(vllm_config, "parallel_config", None),
+        "decode_context_parallel_size",
+        1,
+    )
 
     def block_count(num_tokens: int, group: KVCacheGroup) -> int:
         return _reserved_block_count(
@@ -116,10 +120,21 @@ def _cap_num_warmup_reqs(
     """Limit synthetic requests to the scheduler's token budget."""
     spec_config = model_runner.speculative_config
     num_draft_slots = (
-        spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
+        getattr(spec_config, "max_num_new_slots_for_drafting", 0)
+        if spec_config is not None
+        else 0
+    )
+    max_num_tokens = getattr(
+        model_runner,
+        "max_num_tokens",
+        getattr(
+            getattr(model_runner, "scheduler_config", None),
+            "max_num_batched_tokens",
+            num_reqs * (num_tokens_per_req + num_draft_slots),
+        ),
     )
     return min(
-        num_reqs, model_runner.max_num_tokens // (num_tokens_per_req + num_draft_slots)
+        num_reqs, max_num_tokens // (num_tokens_per_req + num_draft_slots)
     )
 
 
@@ -160,6 +175,11 @@ def _fixed_draft_counts(model_runner: GPUModelRunner) -> Iterator[None]:
         if adaptive_sampling:
             assert rejection_sampler is not None
             rejection_sampler.enable_adaptive_verification = True
+
+
+def _sink_draft_zero(model_runner: GPUModelRunner) -> bool:
+    sink = getattr(model_runner, "sink", None)
+    return sink is not None and sink.rejection
 
 
 def run_mixed_prefill_decode_warmup(
@@ -327,7 +347,12 @@ def run_mixed_prefill_decode_warmup(
     mixed_output.num_scheduled_tokens = dict.fromkeys(
         decode_req_ids, decode_scheduled_tokens
     )
-    if num_spec_steps:
+    if with_decode and _sink_draft_zero(model_runner):
+        mixed_output.scheduled_spec_decode_tokens = {
+            req_id: [0] * decode_scheduled_tokens for req_id in decode_req_ids
+        }
+        mixed_output.sink_draft_zero_req_ids = set(decode_req_ids)
+    elif num_spec_steps:
         mixed_output.scheduled_spec_decode_tokens = {
             req_id: [0] * num_spec_steps for req_id in decode_req_ids
         }
@@ -545,29 +570,53 @@ def warmup_kernels(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    *,
+    post_capture: bool = False,
 ) -> None:
     """Run scheduler-realistic prefill and decode steps to JIT compile kernels.
 
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with _fixed_draft_counts(model_runner):
-        _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
-        # All PP ranks must run the same forwards to match sends and receives.
-        if model_runner.speculative_config is not None:
-            # Greedy batches skip logits processing, so rejection kernels
-            # also see model-dtype logits instead of FP32.
-            _warmup_kernels(
-                model_runner, worker_execute_model, worker_sample_tokens, greedy=True
-            )
-    adaptive_verification = model_runner.adaptive_verification
-    if adaptive_verification is not None:
-        adaptive_verification.warmup_budget_kernel()
-    acceptance_estimator = getattr(
-        model_runner.speculator, "acceptance_estimator", None
-    )
-    if acceptance_estimator is not None:
-        acceptance_estimator.warmup()
+    sink = getattr(model_runner, "sink", None)
+    if sink is not None:
+        sink.warming = True
+    try:
+        with _fixed_draft_counts(model_runner):
+            if post_capture:
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    post_capture=True,
+                )
+            else:
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                )
+                if model_runner.speculative_config is not None:
+                    _warmup_kernels(
+                        model_runner,
+                        worker_execute_model,
+                        worker_sample_tokens,
+                        greedy=True,
+                    )
+    finally:
+        if sink is not None:
+            sink.end_warmup()
+    if not post_capture:
+        adaptive_verification = model_runner.adaptive_verification
+        if adaptive_verification is not None and hasattr(
+            adaptive_verification, "warmup_budget_kernel"
+        ):
+            adaptive_verification.warmup_budget_kernel()
+        acceptance_estimator = getattr(
+            model_runner.speculator, "acceptance_estimator", None
+        )
+        if acceptance_estimator is not None:
+            acceptance_estimator.warmup()
 
 
 def _warmup_kernels(
@@ -575,11 +624,16 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    post_capture: bool = False,
 ) -> None:
     if model_runner.vllm_config.is_mm_encoder_only:
         return
 
-    num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+    num_spec_steps = getattr(
+        model_runner.vllm_config,
+        "num_scheduled_spec_tokens",
+        getattr(model_runner, "num_speculative_steps", 0),
+    )
     decode_query_len = model_runner.decode_query_len
     # Use decode_query_len + 1 tokens so the prefill batch's per-request query
     # length exceeds decode_query_len, preventing it from being misclassified as
@@ -663,7 +717,7 @@ def _warmup_kernels(
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.
-    if model_runner.kv_block_zeroer is not None:
+    if not post_capture and model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
@@ -696,7 +750,7 @@ def _warmup_kernels(
         # Warm up sampler and perform a decode step for non-pooling models.
 
         grammar_output = None
-        if model_runner.is_last_pp_rank:
+        if not post_capture and model_runner.is_last_pp_rank:
             # Build a GrammarOutput to exercise the structured output bitmask
             # kernel during the prefill step.
             vocab_size = model_runner.model_config.get_vocab_size()
@@ -715,6 +769,10 @@ def _warmup_kernels(
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
+        draft_zero = _sink_draft_zero(model_runner)
+        uniform_query_len = getattr(
+            model_runner, "uniform_decode_query_len", decode_query_len
+        )
 
         def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""
@@ -726,8 +784,9 @@ def _warmup_kernels(
 
             step_num_scheduled_tokens: dict[str, int] = {}
             step_spec_tokens: dict[str, list[int]] = {}
-            for i, use_spec in zip(indices, spec_flags):
-                num_tokens = decode_query_len if use_spec else 1
+            for position, (i, use_spec) in enumerate(zip(indices, spec_flags)):
+                query_len = decode_query_len if position == 0 else uniform_query_len
+                num_tokens = query_len if use_spec else 1
                 after = req_computed[i] + num_tokens
                 deltas = [
                     block_count(after, spec) - held
@@ -740,12 +799,18 @@ def _warmup_kernels(
                     held + delta for held, delta in zip(req_blocks[i], deltas)
                 ]
                 step_num_scheduled_tokens[req_ids[i]] = num_tokens
-                if use_spec:
-                    step_spec_tokens[req_ids[i]] = [0] * num_spec_steps
+                if draft_zero:
+                    step_spec_tokens[req_ids[i]] = [0] * num_tokens
+                elif use_spec:
+                    step_spec_tokens[req_ids[i]] = [0] * (
+                        query_len - decode_query_len + num_spec_steps
+                    )
 
             decode_output = SchedulerOutput.make_empty()
             decode_output.num_spec_tokens_to_schedule = num_spec_steps
             decode_output.scheduled_cached_reqs = cached_req_data
+            if draft_zero:
+                decode_output.sink_draft_zero_req_ids = {req_ids[i] for i in indices}
             decode_output.num_scheduled_tokens = step_num_scheduled_tokens
             decode_output.scheduled_spec_decode_tokens = step_spec_tokens
             decode_output.total_num_scheduled_tokens = sum(
@@ -755,8 +820,8 @@ def _warmup_kernels(
             worker_execute_model(decode_output)
             worker_sample_tokens(None)
 
-            for i, use_spec in zip(indices, spec_flags):
-                req_computed[i] += decode_query_len if use_spec else 1
+            for i in indices:
+                req_computed[i] += step_num_scheduled_tokens[req_ids[i]]
 
         all_indices = list(range(num_reqs))
         use_spec_decode = num_spec_steps > 0
@@ -775,12 +840,13 @@ def _warmup_kernels(
                 # Exercise the model paths that split a batch by whether each
                 # request received draft tokens.
                 decode_steps.append(([0, 1], [False, False]))
-        if num_reqs > 1:
-            decode_steps.append(([0], [use_spec_decode]))
-            if use_spec_decode:
+        if not post_capture:
+            if num_reqs > 1:
+                decode_steps.append(([0], [use_spec_decode]))
+                if use_spec_decode:
+                    decode_steps.append(([0], [False]))
+            elif use_spec_decode:
                 decode_steps.append(([0], [False]))
-        elif use_spec_decode:
-            decode_steps.append(([0], [False]))
 
         for step_indices, step_spec_flags in decode_steps:
             _run_decode_step(step_indices, step_spec_flags)
@@ -793,6 +859,6 @@ def _warmup_kernels(
         # Reset state for drafters that learn across requests.
         model_runner.speculator.reset_state()
     model_runner.kv_connector.set_disabled(False)
-    if model_runner.kv_block_zeroer is not None:
+    if not post_capture and model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
