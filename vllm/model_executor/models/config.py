@@ -14,7 +14,7 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
     from vllm.config.cache import MambaDType
 
 
@@ -28,6 +28,12 @@ class VerifyAndUpdateConfig:
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        return
+
+    @staticmethod
+    def update_model_config_for_parallelism(
+        model_config: "ModelConfig", parallel_config: "ParallelConfig"
+    ) -> None:
         return
 
 
@@ -971,6 +977,9 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 vllm_config
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
+        from spark_ds41.model.config import update_deepseek_v41_vllm_config
+
+        update_deepseek_v41_vllm_config(vllm_config)
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -994,6 +1003,17 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 model_config.hf_text_config.quantization_config["quant_method"] = (
                     "deepseek_v4_fp8"
                 )
+        from spark_ds41.model.config import update_deepseek_v41_model_config
+
+        update_deepseek_v41_model_config(model_config)
+
+    @staticmethod
+    def update_model_config_for_parallelism(
+        model_config: "ModelConfig", parallel_config: "ParallelConfig"
+    ) -> None:
+        from spark_ds41.model.config import update_deepseek_v41_parallel_config
+
+        update_deepseek_v41_parallel_config(model_config, parallel_config)
 
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
@@ -1883,6 +1903,42 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 
+
+class DeepseekV41ForCausalLMConfig(DeepseekV4ForCausalLMConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from spark_ds41.model.config import update_deepseek_v41_vllm_config
+
+        update_deepseek_v41_vllm_config(vllm_config, known_v41=True)
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if (
+            attention_config is not None
+            and hasattr(attention_config, "indexer_sparse_logits")
+            and hasattr(vllm_config, "model_config")
+        ):
+            if attention_config.indexer_sparse_logits is None:
+                attention_config.indexer_sparse_logits = (
+                    _indexer_sparse_logits_supported(vllm_config)
+                )
+            _set_deepseek_indexer_logits_dtype(vllm_config)
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        DeepseekV4ForCausalLMConfig.verify_and_update_model_config(model_config)
+        from spark_ds41.model.config import update_deepseek_v41_model_config
+
+        update_deepseek_v41_model_config(model_config, known_v41=True)
+
+    @staticmethod
+    def update_model_config_for_parallelism(
+        model_config: "ModelConfig", parallel_config: "ParallelConfig"
+    ) -> None:
+        from spark_ds41.model.config import update_deepseek_v41_parallel_config
+
+        update_deepseek_v41_parallel_config(
+            model_config, parallel_config, known_v41=True
+        )
+
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
@@ -1890,7 +1946,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
-    "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
+    "DeepseekV41ForCausalLM": DeepseekV41ForCausalLMConfig,
+    "DSparkV41DraftModel": DeepseekV41ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,

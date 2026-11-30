@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
+from vllm.distributed.communication_op import tensor_model_parallel_reduce_scatter
 from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
@@ -285,6 +286,12 @@ class MoERunner(MoERunnerInterface):
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
+        try:
+            from vllm.config import get_current_vllm_config
+
+            self._spark_vllm_config = get_current_vllm_config()
+        except Exception:
+            self._spark_vllm_config = None
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -533,6 +540,9 @@ class MoERunner(MoERunnerInterface):
         if output_is_reduced is None:
             output_is_reduced = self._fused_output_is_reduced
 
+        _hook = getattr(self, "_l2_prefetch_pre_reduce_hook", None)
+        if _hook is not None:
+            _hook(states.shape[0])
         if (
             not self.moe_config.is_sequence_parallel
             and not self.moe_config.skip_final_all_reduce
@@ -622,6 +632,104 @@ class MoERunner(MoERunnerInterface):
             assert shared_experts_input is not None
             self._shared_experts(shared_experts_input, order)
 
+    def reserve_profile_scratch(self, max_num_tokens: int) -> None:
+        """Reserve worst-case MoE workspace before locking the workspace arena
+        when profile_run is skipped under pinned kv_cache_memory_bytes."""
+        if current_platform.is_cpu() or max_num_tokens <= 0:
+            return
+        from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        if not is_workspace_manager_initialized():
+            return
+        kernel = getattr(self._quant_method, "moe_kernel", None)
+        impl = getattr(kernel, "impl", None)
+        if not isinstance(impl, mk.FusedMoEKernelModularImpl):
+            return
+        workspace_manager = current_workspace_manager()
+        device = workspace_manager._device
+        in_dtype = self.moe_config.in_dtype
+        out_dtype = getattr(impl.fused_experts, "output_dtype", in_dtype) or in_dtype
+        hidden_dim = self.moe_config.hidden_dim
+        alloc_hidden_dim = (
+            hidden_dim // 2
+            if getattr(impl.fused_experts, "quant_dtype", None) == "nvfp4"
+            and not getattr(impl.fused_experts, "expects_unquantized_inputs", True)
+            else hidden_dim
+        )
+        from vllm.config import get_current_vllm_config
+        from vllm.v1.worker.workspace import _workspace_lane
+
+        effective_max = max_num_tokens
+        vllm_config = getattr(self, "_spark_vllm_config", None)
+        if vllm_config is None:
+            try:
+                vllm_config = get_current_vllm_config()
+            except Exception:
+                vllm_config = None
+        lane = _workspace_lane.get()
+        if vllm_config is not None:
+            if lane != 0:
+                max_num_seqs = int(
+                    getattr(vllm_config.scheduler_config, "max_num_seqs", 0) or 0
+                )
+                spec_cfg = vllm_config.speculative_config
+                num_spec = int(
+                    getattr(vllm_config, "num_verification_tokens", 0)
+                    or (getattr(spec_cfg, "num_speculative_tokens", 0) if spec_cfg else 0)
+                    or 0
+                )
+                capture_max = int(
+                    getattr(
+                        vllm_config.compilation_config,
+                        "max_cudagraph_capture_size",
+                        0,
+                    )
+                    or 0
+                )
+                draft_max = max(max_num_seqs * (num_spec + 1), capture_max)
+                if draft_max > 0:
+                    effective_max = min(effective_max, draft_max)
+            log_flag = f"_spark_moe_reserve_logged_lane_{lane}"
+            if not getattr(vllm_config, log_flag, False):
+                setattr(vllm_config, log_flag, True)
+                logger.info(
+                    "[moe_runner] reserve_profile_scratch lane=%d max_num_tokens=%d effective_max=%d",
+                    lane,
+                    max_num_tokens,
+                    effective_max,
+                )
+
+        candidate_rows: set[int] = {effective_max}
+        plan = getattr(impl.fused_experts, "_plan", None)
+        if plan is not None:
+            topk = getattr(plan, "topk", 0)
+            num_experts = getattr(plan, "num_experts", 0)
+            if topk > 0 and num_experts > 0:
+                for attr in ("decode_block_M", "block_M"):
+                    bm = getattr(plan, attr, 0)
+                    if bm > 0:
+                        tier_max = (bm * num_experts - 1) // topk
+                        if 0 < tier_max < effective_max:
+                            candidate_rows.add(tier_max)
+        for rows in sorted(candidate_rows):
+            impl._allocate_buffers(
+                out_dtype,
+                device,
+                rows,
+                rows,
+                self.moe_config.intermediate_size_per_partition,
+                alloc_hidden_dim,
+                self.moe_config.experts_per_token,
+                self.moe_config.num_experts,
+                self.moe_config.num_local_experts,
+                None,
+                self.moe_config.activation,
+            )
+
     def _apply_quant_method(
         self,
         hidden_states: torch.Tensor,
@@ -647,6 +755,36 @@ class MoERunner(MoERunnerInterface):
         self._maybe_apply_shared_experts(
             shared_experts_input, SharedExpertsOrder.NO_OVERLAP
         )
+        _fold_experts = self._spark_fused_experts()
+        _launch_shared = None
+        if getattr(_fold_experts, "fold_shared", False):
+            assert self._shared_experts is not None
+            assert shared_experts_input is not None
+            _order = self._shared_experts._determine_shared_experts_order(
+                shared_experts_input
+            )
+            if _order == SharedExpertsOrder.NO_OVERLAP:
+                _fold_experts.combine_addend = self._shared_experts.peek_output()
+            else:
+                if not shared_experts_overlapping:
+                    _se = self._shared_experts
+
+                    def _launch() -> None:
+                        nonlocal _launch_shared, shared_experts_overlapping
+                        if _launch_shared is None:
+                            return
+                        _launch_shared = None
+                        shared_experts_overlapping = _se.maybe_forward_async(
+                            shared_experts_input
+                        )
+
+                    _launch_shared = _launch
+                    if (
+                        not getattr(self.router, "routes_hidden_states", False)
+                        or hidden_states.shape[0] > 16
+                    ):
+                        _launch_shared()
+                _fold_experts.combine_addend = self._shared_experts.wait_output
 
         if (
             self.routed_experts.quant_method.is_monolithic
@@ -681,20 +819,32 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
-            )
+            if _launch_shared is not None:
+                self.router._post_gate_hook = _launch_shared
+            try:
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+            finally:
+                if hasattr(self.router, "_post_gate_hook"):
+                    self.router._post_gate_hook = None
+            if _launch_shared is not None:
+                _launch_shared()
 
-            fused_out = self.routed_experts.forward_modular(
+            try:
+                fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+            finally:
+                if _fold_experts is not None and hasattr(_fold_experts, "combine_addend"):
+                    _fold_experts.combine_addend = None
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -740,12 +890,103 @@ class MoERunner(MoERunnerInterface):
             result = result + zero_expert_output
         return result
 
+    def _spark_fused_experts(self):
+        moe_kernel = getattr(self._quant_method, "moe_kernel", None)
+        if moe_kernel is not None:
+            impl = getattr(moe_kernel, "impl", moe_kernel)
+            return getattr(impl, "fused_experts", None)
+        return getattr(self._quant_method, "modular_experts", None)
+
+    def _shared_output_fold(
+        self, shared_experts_input: torch.Tensor | None
+    ):
+        if (
+            self._shared_experts is None
+            or shared_experts_input is None
+            or self._fused_output_is_reduced
+            or getattr(self.routed_output_transform, "accumulates_residual", False)
+            or self.routed_output_transform is not None
+        ):
+            return None
+        experts = self._spark_fused_experts()
+        if experts is None or not getattr(experts, "folds_shared_output", False):
+            return None
+        order = self._shared_experts._determine_shared_experts_order(
+            shared_experts_input
+        )
+        if order == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED:
+            supported = getattr(experts, "folds_deferred_shared_output", False)
+        else:
+            supported = order == SharedExpertsOrder.NO_OVERLAP
+        return experts if supported else None
+
+    def _reduce_scatter_final_output(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output: torch.Tensor,
+        padded_rows: int,
+        trunc_size: int | None,
+        output_is_reduced: bool,
+        combine=None,
+    ) -> torch.Tensor:
+        if (
+            output_is_reduced
+            or self.moe_config.is_sequence_parallel
+            or self.moe_config.skip_final_all_reduce
+            or isinstance(self.router, ZeroExpertRouter)
+        ):
+            raise NotImplementedError("MoE reduce-scatter needs an unreduced output")
+        rows = fused_output.shape[0]
+        dtype = (
+            fused_output.dtype
+            if shared_output is None
+            else torch.result_type(shared_output, fused_output)
+        )
+        if dtype != self.moe_config.in_dtype:
+            dtype = self.moe_config.in_dtype
+        _hook = getattr(self, "_l2_prefetch_pre_reduce_hook", None)
+        _reduce = getattr(self, "_sp_project_reduce_scatter_hook", None)
+        if _reduce is not None:
+            if trunc_size is not None:
+                raise NotImplementedError(
+                    "MoE reduce-scatter hook with a trimmed output"
+                )
+            if combine is None:
+                raise NotImplementedError(
+                    "MoE reduce-scatter hook needs the experts' deferred combine"
+                )
+            return _reduce(
+                combine,
+                rows,
+                padded_rows,
+                fused_output.shape[1:],
+                dtype,
+                fused_output.device,
+                None if _hook is None else lambda: _hook(rows),
+            )
+        states = fused_output.new_empty(
+            (padded_rows, *fused_output.shape[1:]), dtype=dtype
+        )
+        states[rows:].zero_()
+        if shared_output is None:
+            states[:rows].copy_(fused_output)
+        else:
+            torch.add(shared_output, fused_output, out=states[:rows])
+        if _hook is not None:
+            _hook(rows)
+        if self.moe_config.tp_size == 1:
+            return states[..., :trunc_size] if trunc_size is not None else states
+
+        states = tensor_model_parallel_reduce_scatter(states, dim=0)
+        return states[..., :trunc_size] if trunc_size is not None else states
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        reduce_scatter_rows: int | None = None,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
@@ -789,16 +1030,40 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if self._quant_method.has_unpadded_output
-            else 0,
+        fold = (
+            self._shared_output_fold(shared_experts_input)
+            if og_hidden_dim_pre_xform is None and og_hidden_dim_post_xform is None
+            else None
         )
+        defer = (
+            fold is not None
+            and reduce_scatter_rows is not None
+            and getattr(self, "_sp_project_reduce_scatter_hook", None) is not None
+        )
+        deferred_combine = None
+        if fold is not None:
+            fold.fold_shared = True
+            fold.defer_combine = defer
+            fold.deferred_combine = None
+        try:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if self._quant_method.has_unpadded_output
+                else 0,
+            )
+            if defer and fold is not None:
+                deferred_combine = fold.deferred_combine
+        finally:
+            if fold is not None:
+                fold.fold_shared = False
+                fold.combine_addend = None
+                fold.defer_combine = False
+                fold.deferred_combine = None
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -812,6 +1077,8 @@ class MoERunner(MoERunnerInterface):
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
         fused_output = cast(torch.Tensor, fused_output)
+        if fold is not None:
+            shared_output = None
 
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
@@ -852,9 +1119,19 @@ class MoERunner(MoERunnerInterface):
                 fused_output if shared_output is None else shared_output + fused_output
             )
 
-        result = self._maybe_reduce_final_output(
-            result, og_hidden_dim_post_xform, fused_output_is_reduced
-        )
+        if reduce_scatter_rows is not None:
+            result = self._reduce_scatter_final_output(
+                None,
+                result,
+                reduce_scatter_rows,
+                og_hidden_dim_post_xform,
+                fused_output_is_reduced,
+                combine=deferred_combine,
+            )
+        else:
+            result = self._maybe_reduce_final_output(
+                result, og_hidden_dim_post_xform, fused_output_is_reduced
+            )
 
         return self._maybe_add_zero_expert_output(result)
 
@@ -990,7 +1267,10 @@ class MoERunner(MoERunnerInterface):
         # If using multi-stream overlap for shared experts, we must launch it
         # before routed expert dispatch.
         shared_experts_overlapping = False
-        if self._shared_experts is not None:
+        _fold_experts = self._spark_fused_experts()
+        if self._shared_experts is not None and not getattr(
+            _fold_experts, "fold_shared", False
+        ):
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
                 shared_experts_input
             )

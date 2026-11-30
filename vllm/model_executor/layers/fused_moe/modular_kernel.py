@@ -1485,9 +1485,10 @@ class FusedMoEKernelModularImpl:
             out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 
+        out_dtype = getattr(self.fused_experts, "output_dtype", in_dtype)
         workspace13, workspace2, fused_out, fused_out_is_specialized = (
             self._allocate_buffers(
-                in_dtype,
+                out_dtype,
                 a1q.device,
                 M_full,
                 M_full,
@@ -1674,7 +1675,8 @@ class FusedMoEKernelModularImpl:
             (
                 *hidden_states.shape[:-1],
                 self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
-            )
+            ),
+            dtype=getattr(self.fused_experts, "output_dtype", hidden_states.dtype),
         )
 
         local_num_experts = w1.shape[0]

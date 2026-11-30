@@ -467,6 +467,10 @@ def FusedMoEFactory(
     if runner_cls is None:
         runner_cls = MoERunner
 
+    routed_experts._router_indices_dtype = getattr(router, "indices_dtype", None)
+    if (router_max_rows := getattr(router, "max_rows", None)) is not None:
+        routed_experts._router_max_rows = router_max_rows
+
     runner = runner_cls(
         layer_name=layer_name,
         moe_config=moe_config,

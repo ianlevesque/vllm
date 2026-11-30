@@ -168,15 +168,19 @@ class DSparkMarkovHead(nn.Module):
 class DSparkConfidenceHead(nn.Module):
     """DSpark acceptance-confidence head."""
 
+    tp_invariant: bool = False
+
     def __init__(
         self,
         input_dim: int,
-        prefix: str,
+        prefix: str = "",
         bias: bool = False,
         with_markov: bool = True,
+        tp_invariant: bool = False,
     ) -> None:
         super().__init__()
         self.with_markov = with_markov
+        self.tp_invariant = tp_invariant
         self.proj = ReplicatedLinear(
             input_dim,
             1,

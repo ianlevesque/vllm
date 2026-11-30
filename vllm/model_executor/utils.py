@@ -98,6 +98,11 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     a CPU temporary. Sources with at most one element are skipped: they count
     as contiguous with any stride, which `view(torch.uint8)` rejects.
     """
+    from spark_ds41.direct_io.weight_transfer import _writer
+
+    writer = _writer.get()
+    if writer is not None and not dst.is_meta and writer(dst, src):
+        return dst
     if (
         src.dtype != dst.dtype
         and src.dtype in _BYTE_CONTAINERS

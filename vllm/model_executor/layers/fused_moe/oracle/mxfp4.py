@@ -154,6 +154,7 @@ class Mxfp4MoeBackend(Enum):
     # b12x backends
     B12X_MXFP4_MXFP8 = "B12X_MXFP4_MXFP8"
     B12X_MXFP4_BF16 = "B12X_MXFP4_BF16"
+    TILELANG_MXFP4_MXFP8 = "TILELANG_MXFP4_MXFP8"
     # DeepGEMM FP8xFP4 backend (SM100+)
     DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
     # FlashInfer TRTLLM backends
@@ -227,6 +228,11 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
 
         return [B12xExperts]
+
+    elif backend == Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8:
+        from spark_ds41.tilelang.moe_experts import TileLangExperts
+
+        return [TileLangExperts]
 
     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
@@ -383,6 +389,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     """
     mapping: dict[str, list[Mxfp4MoeBackend]] = {
         "b12x": list(B12X_BACKENDS),
+        "tilelang": [Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8],
         "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
         "flashinfer_trtllm": [
             Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
@@ -496,7 +503,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     """Map backend to its activation key (FP8, MXFP8, or None for BF16)."""
     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         return kFp8Dynamic128Sym
-    if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+    if backend in (Mxfp4MoeBackend.B12X_MXFP4_MXFP8, Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8):
         return kMxfp8Dynamic
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
@@ -874,7 +881,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
-    if backend in B12X_BACKENDS:
+    if backend in (*B12X_BACKENDS, Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8):
         # b12x plans for the exact model dimensions. B12xExperts validates the
         # required MXFP4 block alignment before selecting the backend.
         return hidden_size, intermediate_size
@@ -1619,7 +1626,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
         is_gfx1250 = on_gfx1250()
 
-    if mxfp4_backend in B12X_BACKENDS:
+    if mxfp4_backend in (*B12X_BACKENDS, Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8):
         return (
             w13_weight.data,
             w2_weight.data,
@@ -2138,7 +2145,7 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
-    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+    if mxfp4_backend in (Mxfp4MoeBackend.B12X_MXFP4_MXFP8, Mxfp4MoeBackend.TILELANG_MXFP4_MXFP8):
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,

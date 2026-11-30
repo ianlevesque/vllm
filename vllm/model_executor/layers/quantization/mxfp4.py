@@ -785,31 +785,75 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.num_experts = num_experts
         self.intermediate_size = intermediate_size_per_partition
         self.hidden_size = hidden_size
+        import vllm.envs as envs
+        from spark_ds41.direct_io.direct_loader import (
+            is_deferring_arena_weight_alloc,
+        )
+
         weight_loader = extra_weight_attrs.pop("weight_loader")
         scale_weight_loader = Mxfp4MoEMethod.get_scale_weight_loader(weight_loader)
 
+        slot_target = envs.VLLM_DS41_EXPERT_SLOTS
+        prefix = getattr(layer, "prefix", None) or getattr(layer, "layer_name", "") or ""
+        is_draft_layer = "dspark" in prefix or "mtp" in prefix
+        if not is_draft_layer and "layers." in prefix:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            try:
+                is_draft_layer = extract_layer_index(prefix) >= 40
+            except ValueError:
+                pass
+        use_slot_meta = (
+            slot_target != 0
+            and not is_draft_layer
+            and (slot_target < 0 or slot_target < num_experts)
+        )
+        defer_arena_meta = (not use_slot_meta) and is_deferring_arena_weight_alloc()
+        if use_slot_meta:
+            self.uses_meta_device = True
+            alloc_fn = lambda shape, dt: torch.empty(
+                shape, dtype=dt, device=torch.device("meta")
+            )
+        elif defer_arena_meta:
+            alloc_fn = lambda shape, dt: torch.empty((1,), dtype=dt).expand(shape)
+        else:
+            alloc_fn = lambda shape, dt: torch.zeros(shape, dtype=dt)
+
+        def _mark_deferred(param: torch.nn.Parameter) -> torch.nn.Parameter:
+            if defer_arena_meta:
+                param._direct_deferred_alloc = True
+            return param
+
         # Fused gate_up_proj (column parallel)
-        w13_weight = torch.nn.Parameter(
-            torch.zeros(
-                num_experts,
-                self.moe.w13_num_shards * intermediate_size_per_partition,
-                hidden_size // 2,
-                dtype=weight_dtype,
-            ),
-            requires_grad=False,
+        w13_weight = _mark_deferred(
+            torch.nn.Parameter(
+                alloc_fn(
+                    (
+                        num_experts,
+                        self.moe.w13_num_shards * intermediate_size_per_partition,
+                        hidden_size // 2,
+                    ),
+                    weight_dtype,
+                ),
+                requires_grad=False,
+            )
         )
         layer.register_parameter("w13_weight", w13_weight)
         set_weight_attrs(w13_weight, extra_weight_attrs)
         set_weight_attrs(w13_weight, {"weight_loader": weight_loader})
 
-        w13_weight_scale = torch.nn.Parameter(
-            torch.zeros(
-                num_experts,
-                self.moe.w13_num_shards * intermediate_size_per_partition,
-                hidden_size // mxfp4_block,
-                dtype=scale_dtype,
-            ),
-            requires_grad=False,
+        w13_weight_scale = _mark_deferred(
+            torch.nn.Parameter(
+                alloc_fn(
+                    (
+                        num_experts,
+                        self.moe.w13_num_shards * intermediate_size_per_partition,
+                        hidden_size // mxfp4_block,
+                    ),
+                    scale_dtype,
+                ),
+                requires_grad=False,
+            )
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
         set_weight_attrs(w13_weight_scale, extra_weight_attrs)
@@ -817,27 +861,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13_weight_scale.quant_method = "block"
 
         # down_proj (row parallel)
-        w2_weight = torch.nn.Parameter(
-            torch.zeros(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // 2,
-                dtype=weight_dtype,
-            ),
-            requires_grad=False,
+        w2_weight = _mark_deferred(
+            torch.nn.Parameter(
+                alloc_fn(
+                    (
+                        num_experts,
+                        hidden_size,
+                        intermediate_size_per_partition // 2,
+                    ),
+                    weight_dtype,
+                ),
+                requires_grad=False,
+            )
         )
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
         set_weight_attrs(w2_weight, {"weight_loader": weight_loader})
 
-        w2_weight_scale = torch.nn.Parameter(
-            torch.zeros(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // mxfp4_block,
-                dtype=scale_dtype,
-            ),
-            requires_grad=False,
+        w2_weight_scale = _mark_deferred(
+            torch.nn.Parameter(
+                alloc_fn(
+                    (
+                        num_experts,
+                        hidden_size,
+                        intermediate_size_per_partition // mxfp4_block,
+                    ),
+                    scale_dtype,
+                ),
+                requires_grad=False,
+            )
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
@@ -846,10 +898,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if self.moe.has_bias:
             w13_bias = torch.nn.Parameter(
-                torch.zeros(
-                    num_experts,
-                    self.moe.w13_num_shards * intermediate_size_per_partition,
-                    dtype=torch.bfloat16,
+                alloc_fn(
+                    (
+                        num_experts,
+                        self.moe.w13_num_shards * intermediate_size_per_partition,
+                    ),
+                    torch.bfloat16,
                 ),
                 requires_grad=False,
             )
@@ -858,16 +912,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             set_weight_attrs(w13_bias, {"weight_loader": weight_loader})
 
             w2_bias = torch.nn.Parameter(
-                torch.zeros(
-                    num_experts,
-                    hidden_size,
-                    dtype=torch.bfloat16,
-                ),
+                alloc_fn((num_experts, hidden_size), torch.bfloat16),
                 requires_grad=False,
             )
             layer.register_parameter("w2_bias", w2_bias)
             set_weight_attrs(w2_bias, extra_weight_attrs)
             set_weight_attrs(w2_bias, {"weight_loader": weight_loader})
+
+        if use_slot_meta:
+            from vllm.model_executor.model_loader.reload.layerwise import (
+                initialize_online_processing,
+            )
+
+            initialize_online_processing(layer)
 
     def _setup_kernel(
         self,
@@ -1031,6 +1088,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.moe_kernel.fused_experts.keep_constants(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        layer._already_called_process_weights_after_loading = True
         if self.mxfp4_backend == Mxfp4MoeBackend.NONE:
             return
 

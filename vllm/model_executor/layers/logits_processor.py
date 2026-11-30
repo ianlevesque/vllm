@@ -73,6 +73,8 @@ class LogitsProcessor(PluggableLayer):
         scale: float = 1.0,
         logits_as_input: bool = False,
         soft_cap: float | None = None,
+        *,
+        lm_head: torch.nn.Module | None = None,
     ) -> None:
         """Args:
         scale: A scaling factor to apply to the logits.
@@ -92,8 +94,35 @@ class LogitsProcessor(PluggableLayer):
         # Dtype of the lm_head projection. Defaults to the model dtype; an
         # fp32 head (via `--hf-overrides '{"head_dtype": "float32"}'`) is
         # required for RL training-inference consistency.
-        model_config = get_current_vllm_config().model_config
+        vllm_config = get_current_vllm_config()
+        model_config = vllm_config.model_config
         self.head_dtype = model_config.head_dtype if model_config is not None else None
+        kernel_config = getattr(vllm_config, "kernel_config", None)
+        self.use_tilelang_vocab_projection = (
+            getattr(kernel_config, "linear_backend", None) == "tilelang"
+        )
+        self._tilelang_vocab_heads: list[VocabParallelEmbedding] = []
+        if lm_head is not None:
+            self.prepare_vocab_projection(lm_head)
+
+    def prepare_vocab_projection(self, lm_head: torch.nn.Module) -> None:
+        if self.use_tilelang_vocab_projection:
+            if (
+                not _is_packed_head(lm_head)
+                and not hasattr(lm_head, "tilelang_vocab_dtype")
+                and _is_plain_bf16_head(lm_head)
+            ):
+                lm_head.tilelang_vocab_dtype = self.head_dtype or lm_head.weight.dtype
+                self._tilelang_vocab_heads.append(lm_head)
+
+    def declare_kernels(self) -> None:
+        heads = getattr(self, "_tilelang_vocab_heads", None)
+        if not heads:
+            return
+        from spark_ds41.tilelang.vocab import prepare_bf16_head
+
+        for head in heads:
+            prepare_bf16_head(head, head.tilelang_vocab_dtype)
 
     def forward(
         self,
@@ -144,6 +173,16 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        if (
+            self.use_tilelang_vocab_projection
+            and embedding_bias is None
+            and hasattr(lm_head, "tilelang_vocab")
+        ):
+            from spark_ds41.tilelang.vocab import project_head
+
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits = project_head(lm_head, flat)
+            return logits.reshape(*hidden_states.shape[:-1], -1)
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
@@ -336,3 +375,23 @@ class LogitsProcessor(PluggableLayer):
         s += f", org_vocab_size={self.org_vocab_size}"
         s += f", scale={self.scale}, logits_as_input={self.logits_as_input}"
         return s
+
+
+def _is_packed_head(head: torch.nn.Module) -> bool:
+    from spark_ds41.worker.packed_bf16 import PackedBf16LmHeadMethod
+
+    return isinstance(getattr(head, "quant_method", None), PackedBf16LmHeadMethod)
+
+
+def _is_plain_bf16_head(head: torch.nn.Module) -> bool:
+    """A loaded, unquantized, contiguous BF16 vocabulary head on the GPU."""
+    return (
+        isinstance(head, VocabParallelEmbedding)
+        and isinstance(
+            head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+        )
+        and head.weight.ndim == 2
+        and head.weight.dtype == torch.bfloat16
+        and head.weight.is_cuda
+        and head.weight.is_contiguous()
+    )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
@@ -55,12 +57,16 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         **extra_weight_attrs,
     ):
         """Create weights for embedding layer."""
+        shape = (sum(output_partition_sizes), input_size_per_partition)
+        data = None
+        if isinstance(layer, VocabParallelEmbedding):
+            from spark_ds41.worker import display_carveout
+
+            data = display_carveout.allocate(
+                shape, params_dtype, torch.get_default_device()
+            )
         weight = Parameter(
-            torch.empty(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                dtype=params_dtype,
-            ),
+            data if data is not None else torch.empty(*shape, dtype=params_dtype),
             requires_grad=False,
         )
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
@@ -89,6 +95,25 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         return F.embedding(input_, layer.weight)
+
+    def parallel_embedding(
+        self,
+        layer: torch.nn.Module,
+        input_ids: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """This rank's partial embeddings of the 1-D ``input_ids``."""
+        shard = layer.shard_indices
+        return ops.vocab_parallel_embedding(
+            input_ids,
+            layer.weight,
+            shard.org_vocab_start_index,
+            shard.org_vocab_end_index,
+            shard.num_org_vocab_padding,
+            shard.added_vocab_start_index,
+            shard.added_vocab_end_index,
+            out=out,
+        )
 
     def tie_weights(
         self, layer: torch.nn.Module, embed_tokens: "VocabParallelEmbedding"
@@ -268,6 +293,7 @@ class VocabParallelEmbedding(PluggableLayer):
         reduce_results: bool = True,
         quant_method: QuantizeMethodBase | None = None,
         parallel_group: GroupCoordinator | None = None,
+        lm_head_quantization: str | None = None,
     ):
         super().__init__()
 
@@ -285,7 +311,9 @@ class VocabParallelEmbedding(PluggableLayer):
             self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = tp_rank
         self.num_embeddings = num_embeddings
-        self.padding_size = padding_size
+        # The global padded vocabulary must satisfy both the requested storage
+        # alignment and the TP partitioning constraint for every world size.
+        self.padding_size = math.lcm(padding_size, self.tp_size)
         self.org_vocab_size = org_num_embeddings or num_embeddings
         self.num_added_embeddings = num_embeddings - self.org_vocab_size
         self.org_vocab_size_padded = pad_vocab_size(
@@ -329,6 +357,11 @@ class VocabParallelEmbedding(PluggableLayer):
         # method must implement the embedding operation. If we are another
         # layer type like ParallelLMHead, this is not important.
         is_embedding_layer = not isinstance(self, ParallelLMHead)
+        self.runtime_lm_head_quantization: str | None = None
+        if not is_embedding_layer and lm_head_quantization == "packed_bf16":
+            from spark_ds41.worker.packed_bf16 import PackedBf16LmHeadMethod
+            quant_method = PackedBf16LmHeadMethod()
+            self.runtime_lm_head_quantization = "packed_bf16"
         quant_method_implements_embedding = method_has_implemented_embedding(
             type(quant_method)
         )
@@ -524,20 +557,34 @@ class VocabParallelEmbedding(PluggableLayer):
         copy_weight_(param[: loaded_weight.shape[0]].data, loaded_weight)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
+    def _fused_embedding(
+        self, input_ids: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        parallel_emb = getattr(self.quant_method, "parallel_embedding", None)
+        if parallel_emb is not None:
+            return parallel_emb(self, input_ids, out=out)
+        result = ops.vocab_parallel_embedding(
+            input_ids,
+            self.weight,
+            self.shard_indices.org_vocab_start_index,
+            self.shard_indices.org_vocab_end_index,
+            self.shard_indices.num_org_vocab_padding,
+            self.shard_indices.added_vocab_start_index,
+            self.shard_indices.added_vocab_end_index,
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
+
     def forward(self, input_):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
         if self.tp_size == 1:
-            return self.quant_method.embedding(self, input_.long())
+            return self.quant_method.embedding(self, input_.clamp_min(0).long())
 
         if self.use_fused_embedding:
-            output_parallel = ops.vocab_parallel_embedding(
-                input_ if input_.ndim == 1 else input_.reshape(-1),
-                self.weight,
-                self.shard_indices.org_vocab_start_index,
-                self.shard_indices.org_vocab_end_index,
-                self.shard_indices.num_org_vocab_padding,
-                self.shard_indices.added_vocab_start_index,
-                self.shard_indices.added_vocab_end_index,
+            output_parallel = self._fused_embedding(
+                input_ if input_.ndim == 1 else input_.reshape(-1)
             )
             if input_.ndim != 1:
                 output_parallel = output_parallel.view(
@@ -567,6 +614,46 @@ class VocabParallelEmbedding(PluggableLayer):
                 else tensor_model_parallel_all_reduce(output_parallel)
             )
         return output_parallel.view(output_dtype)
+
+    def forward_reduce_scatter(
+        self, input_: torch.Tensor, padded_rows: int
+    ) -> torch.Tensor:
+        rows = input_.shape[0]
+        if (
+            self.tp_size == 1
+            or self.parallel_group is not None
+            or input_.ndim != 1
+            or padded_rows < rows
+            or padded_rows % self.tp_size
+        ):
+            raise ValueError(
+                "Embedding reduce-scatter needs 1-D ids, the default TP group "
+                f"and padded rows divisible by it (rows={rows}, "
+                f"padded_rows={padded_rows}, tp_size={self.tp_size})"
+            )
+        if self.use_fused_embedding:
+            output_parallel = torch.empty(
+                (padded_rows, self.embedding_dim),
+                dtype=self.params_dtype,
+                device=self.weight.device,
+            )
+            self._fused_embedding(input_, out=output_parallel[:rows])
+        else:
+            masked_input, input_mask = get_masked_input_and_mask(
+                input_,
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+                self.shard_indices.num_org_vocab_padding,
+                self.shard_indices.added_vocab_start_index,
+                self.shard_indices.added_vocab_end_index,
+            )
+            local = self.quant_method.embedding(self, masked_input.long())
+            if is_fp8(local.dtype):
+                raise NotImplementedError("FP8 embedding reduce-scatter")
+            output_parallel = local.new_empty((padded_rows, *local.shape[1:]))
+            output_parallel[:rows].copy_(local.masked_fill_(input_mask[:, None], 0))
+        output_parallel[rows:].zero_()
+        return tensor_model_parallel_reduce_scatter(output_parallel, dim=0)
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings}"
@@ -613,6 +700,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         *,
         disable_tp: bool = False,
         quant_method: QuantizeMethodBase | None = None,
+        lm_head_quantization: str | None = None,
     ):
         self.has_bias = bias
         super().__init__(
@@ -625,6 +713,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             prefix,
             disable_tp=disable_tp,
             quant_method=quant_method,
+            lm_head_quantization=lm_head_quantization,
         )
         self.quant_config = quant_config
         if bias:
