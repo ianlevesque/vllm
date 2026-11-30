@@ -87,6 +87,13 @@ class DefaultModelLoader(BaseModelLoader):
         """If defined, safetensors shards holding only weights whose checkpoint
         name (before *prefix*) it accepts are not read."""
 
+        weight_name_prefixes: tuple[str, ...] | None = None
+        """If defined, only checkpoint tensors matching these prefixes are read."""
+
+        file_weight_filter: Callable[[str], bool] | None = None
+        """If defined, only safetensors shards containing at least one accepted
+        weight name are read."""
+
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
 
@@ -154,6 +161,7 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
+        weight_name_prefixes: tuple[str, ...] | None = None,
     ) -> tuple[str, list[str], bool, str]:
         """Prepare weights for the model.
 
@@ -285,6 +293,14 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files = filter_duplicate_safetensors_files(
                     hf_weights_files, hf_folder, index_file
                 )
+            if weight_name_prefixes is not None:
+                from spark_ds41.direct_io.weight_transfer import (
+                    filter_safetensors_files_by_weight_name_prefixes,
+                )
+
+                hf_weights_files = filter_safetensors_files_by_weight_name_prefixes(
+                    hf_weights_files, hf_folder, index_file, weight_name_prefixes
+                )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
 
@@ -307,6 +323,7 @@ class DefaultModelLoader(BaseModelLoader):
                 source.revision,
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
+                weight_name_prefixes=source.weight_name_prefixes,
             )
         )
         if (
@@ -342,26 +359,26 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.use_tqdm_on_load,
             )
         elif use_safetensors:
-            if self.load_config.load_format == "fastsafetensors":
-                weights_iterator = fastsafetensors_weights_iterator(
-                    hf_weights_files,
-                    self.load_config.use_tqdm_on_load,
-                )
-            elif self.load_config.load_format == "instanttensor":
-                vllm_config = get_current_vllm_config_or_none()
-                engram_config = vllm_config.engram_config if vllm_config else None
-                weights_iterator = instanttensor_weights_iterator(
-                    hf_weights_files,
-                    self.load_config.use_tqdm_on_load,
-                    local_expert_ids=self.local_expert_ids,
-                    load_engram_on_cpu=bool(
-                        engram_config and engram_config.cpu_offload
-                    ),
-                )
-            else:
+            def _make_safetensors_iterator(files: list[str]):
+                if self.load_config.load_format == "fastsafetensors":
+                    return fastsafetensors_weights_iterator(
+                        files,
+                        self.load_config.use_tqdm_on_load,
+                    )
+                if self.load_config.load_format == "instanttensor":
+                    vllm_config = get_current_vllm_config_or_none()
+                    engram_config = vllm_config.engram_config if vllm_config else None
+                    return instanttensor_weights_iterator(
+                        files,
+                        self.load_config.use_tqdm_on_load,
+                        local_expert_ids=self.local_expert_ids,
+                        load_engram_on_cpu=bool(
+                            engram_config and engram_config.cpu_offload
+                        ),
+                    )
                 if extra_config.get("enable_multithread_load"):
-                    weights_iterator = multi_thread_safetensors_weights_iterator(
-                        hf_weights_files,
+                    return multi_thread_safetensors_weights_iterator(
+                        files,
                         self.load_config.use_tqdm_on_load,
                         max_workers=extra_config.get(
                             "num_threads", self.DEFAULT_NUM_THREADS
@@ -369,23 +386,39 @@ class DefaultModelLoader(BaseModelLoader):
                         shuffle_safetensors_files=(
                             self.load_config.shuffle_safetensors_files
                         ),
+                        weight_name_prefixes=source.weight_name_prefixes,
                     )
-                else:
-                    weights_iterator = safetensors_weights_iterator(
-                        hf_weights_files,
-                        self.load_config.use_tqdm_on_load,
-                        self.load_config.safetensors_load_strategy,
-                        local_expert_ids=self.local_expert_ids,
-                        safetensors_prefetch_num_threads=(
-                            self.load_config.safetensors_prefetch_num_threads
-                        ),
-                        safetensors_prefetch_block_size=(
-                            self.load_config.safetensors_prefetch_block_size
-                        ),
-                        shuffle_safetensors_files=(
-                            self.load_config.shuffle_safetensors_files
-                        ),
-                    )
+                return safetensors_weights_iterator(
+                    files,
+                    self.load_config.use_tqdm_on_load,
+                    self.load_config.safetensors_load_strategy,
+                    local_expert_ids=self.local_expert_ids,
+                    safetensors_prefetch_num_threads=(
+                        self.load_config.safetensors_prefetch_num_threads
+                    ),
+                    safetensors_prefetch_block_size=(
+                        self.load_config.safetensors_prefetch_block_size
+                    ),
+                    shuffle_safetensors_files=(
+                        self.load_config.shuffle_safetensors_files
+                    ),
+                    weight_name_prefixes=source.weight_name_prefixes,
+                )
+
+            if source.file_weight_filter is not None:
+                from spark_ds41.direct_io.weight_transfer import (
+                    file_backed_safetensors_weights_iterator,
+                )
+
+                weights_iterator = file_backed_safetensors_weights_iterator(
+                    hf_weights_files,
+                    _make_safetensors_iterator,
+                    source.file_weight_filter,
+                    weight_name_prefixes=source.weight_name_prefixes,
+                    local_expert_ids=self.local_expert_ids,
+                )
+            else:
+                weights_iterator = _make_safetensors_iterator(hf_weights_files)
         else:
             if extra_config.get("enable_multithread_load"):
                 weights_iterator = multi_thread_pt_weights_iterator(
@@ -420,6 +453,14 @@ class DefaultModelLoader(BaseModelLoader):
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+            weight_name_prefixes=(
+                getattr(model, "checkpoint_weight_name_prefixes", None)
+                or getattr(model, "weight_name_prefixes", None)
+            ),
+            file_weight_filter=(
+                getattr(model, "checkpoint_file_weight_filter", None)
+                or getattr(model, "should_load_weight", None)
+            ),
         )
         yield from self._get_weights_iterator(primary_weights)
 
@@ -566,6 +607,9 @@ class DefaultModelLoader(BaseModelLoader):
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 
+        from spark_ds41.direct_io.weight_transfer import finish_weight_transfers
+
+        finish_weight_transfers()
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
             "Loading weights took %.2f seconds",

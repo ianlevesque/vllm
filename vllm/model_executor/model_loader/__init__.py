@@ -39,6 +39,7 @@ logger = init_logger(__name__)
 LoadFormats = Literal[
     "auto",
     "hf",
+    "direct",
     "dummy",
     "fastsafetensors",
     "instanttensor",
@@ -131,6 +132,10 @@ def register_model_loader(load_format: str):
 def get_model_loader_cls(load_config: LoadConfig) -> type[BaseModelLoader]:
     """Get the model loader class for the load format."""
     load_format = load_config.load_format
+    if load_format == "direct" and load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
+        from spark_ds41.direct_io.direct_loader import DirectModelLoader
+
+        _LOAD_FORMAT_TO_MODEL_LOADER["direct"] = DirectModelLoader
     if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
         raise ValueError(f"Load format `{load_format}` is not supported")
     return _LOAD_FORMAT_TO_MODEL_LOADER[load_format]

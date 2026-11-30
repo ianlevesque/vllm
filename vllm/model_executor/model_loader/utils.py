@@ -198,6 +198,14 @@ def process_weights_after_loading(
                 if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
                 else nullcontext()
             )
+            track_cuda_reserved = (
+                target_device.type == "cuda" and torch.cuda.is_available()
+            )
+            reserved_before = (
+                torch.cuda.memory_reserved(target_device)
+                if track_cuda_reserved
+                else 0
+            )
             with loading_context, timing_context:
                 # Quantize the staged fused shared experts into their slots.
                 shared_expert_loader = getattr(
@@ -215,8 +223,24 @@ def process_weights_after_loading(
                 module.update_param_tp_status()
             # Repacking transients above can leave large amounts of memory in
             # the caching allocator, which starves the OS on UMA devices.
-            release_device_memory_under_pressure(target_device)
+            if not track_cuda_reserved:
+                release_device_memory_under_pressure(target_device)
+            else:
+                reserved_after = torch.cuda.memory_reserved(target_device)
+                if reserved_after > reserved_before:
+                    releasable = reserved_after - torch.cuda.memory_allocated(
+                        target_device
+                    )
+                    if releasable >= (4 << 30):
+                        release_device_memory_under_pressure(target_device)
+                    elif releasable >= (512 << 20):
+                        import psutil
 
+                        if psutil.virtual_memory().available < (8 << 30):
+                            release_device_memory_under_pressure(target_device)
+
+    if target_device.type == "cuda" and torch.cuda.is_available():
+        release_device_memory_under_pressure(target_device)
     finalize_model_weights(model, target_device)
 
 

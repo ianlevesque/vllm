@@ -56,6 +56,10 @@ from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
 from vllm.utils.cpu_resource_utils import get_available_memory
+
+
+def _get_available_ram_bytes() -> int:
+    return get_available_memory()
 from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
 
@@ -1066,6 +1070,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
+    weight_name_prefixes: tuple[str, ...] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1082,7 +1087,7 @@ def safetensors_weights_iterator(
     fs_type = _get_fs_type(sorted_files)
     is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
-    avail_bytes = get_available_memory()
+    avail_bytes = _get_available_ram_bytes()
     ram_threshold_pct = 90
     fits_in_ram = total_bytes <= (ram_threshold_pct / 100.0) * avail_bytes
     fs_name = fs_type.upper() if fs_type else "unknown"
@@ -1154,9 +1159,13 @@ def safetensors_weights_iterator(
         bar_format=_BAR_FORMAT,
     ):
         if safetensors_load_strategy == "eager":
+            from spark_ds41.direct_io.weight_transfer import matches_weight_name_prefixes
+
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
             for name, param in state_dict.items():
+                if not matches_weight_name_prefixes(name, weight_name_prefixes):
+                    continue
                 if not should_skip_weight(name, local_expert_ids):
                     yield name, param
         elif safetensors_load_strategy == "torchao":
@@ -1171,9 +1180,13 @@ def safetensors_weights_iterator(
                 unflatten_tensor_state_dict,
             )
 
+            from spark_ds41.direct_io.weight_transfer import matches_weight_name_prefixes
+
             with safe_open(st_file, framework="pt") as f:
                 state_dict = {}
                 for name in f.keys():  # noqa: SIM118
+                    if not matches_weight_name_prefixes(name, weight_name_prefixes):
+                        continue
                     if should_skip_weight(name, local_expert_ids):
                         continue
                     state_dict[name] = f.get_tensor(name)
@@ -1190,12 +1203,28 @@ def safetensors_weights_iterator(
                 )
             yield from unflattened_state_dict.items()
         else:
-            with safe_open(st_file, framework="pt") as f:
-                for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
-                        continue
-                    param = f.get_tensor(name)
-                    yield name, param
+            from spark_ds41.direct_io.weight_transfer import (
+                file_backed_safetensors_weights_iterator,
+                matches_weight_name_prefixes,
+            )
+
+            if safetensors_load_strategy == "file":
+                yield from file_backed_safetensors_weights_iterator(
+                    [st_file],
+                    lambda _: iter(()),
+                    lambda _: True,
+                    local_expert_ids=local_expert_ids,
+                    weight_name_prefixes=weight_name_prefixes,
+                )
+            else:
+                with safe_open(st_file, framework="pt") as f:
+                    for name in f.keys():  # noqa: SIM118
+                        if not matches_weight_name_prefixes(name, weight_name_prefixes):
+                            continue
+                        if should_skip_weight(name, local_expert_ids):
+                            continue
+                        param = f.get_tensor(name)
+                        yield name, param
 
 
 def multi_thread_safetensors_weights_iterator(
@@ -1203,6 +1232,8 @@ def multi_thread_safetensors_weights_iterator(
     use_tqdm_on_load: bool,
     max_workers: int = 4,
     shuffle_safetensors_files: bool = False,
+    *,
+    weight_name_prefixes: tuple[str, ...] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Multi-Thread iterate over the weights in the model safetensor files."""
 
@@ -1225,11 +1256,15 @@ def multi_thread_safetensors_weights_iterator(
             bar_format=_BAR_FORMAT,
         )
 
+        from spark_ds41.direct_io.weight_transfer import matches_weight_name_prefixes
+
         for future in futures_iter:
             state_dict = future.result()
             del future
             for key in list(state_dict):
-                yield key, state_dict.pop(key)
+                tensor = state_dict.pop(key)
+                if matches_weight_name_prefixes(key, weight_name_prefixes):
+                    yield key, tensor
 
 
 def runai_safetensors_weights_iterator(
@@ -1616,7 +1651,10 @@ def composed_weight_loader(
     """Create a weight loader that post-processes the weights after loading"""
 
     def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        from spark_ds41.direct_io.weight_transfer import flush_weight_transfers
+
         loader(param, loaded_weight)
+        flush_weight_transfers()
         param.data.copy_(fn(param))
         return
 
@@ -1699,7 +1737,7 @@ def initialize_single_dummy_weight(
         return
 
     if not torch.is_floating_point(param):
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() or current_platform.is_cuda():
             # On ROCm, integer params (e.g. GPTQ qweight/qzeros) are left
             # as torch.empty() by default, giving non-deterministic values
             # across processes. Zero them for reproducibility.
