@@ -364,6 +364,80 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    # Spark DS4.1 / RoCE / direct-loader / GLP environment knobs
+    VLLM_DFLASH_VOCAB_PARALLEL_DRAFT: bool = False
+    VLLM_DS41_CED_REPLAY_WINDOW: int = 128
+    VLLM_DS41_EXPERT_CACHE_DIR: str | None = None
+    VLLM_DS41_EXPERT_DYNAMIC_SLOTS: int = 48
+    VLLM_DS41_EXPERT_FAST_LOOKAHEAD: bool = False
+    VLLM_DS41_EXPERT_HALF_LIFE: float = 64.0
+    VLLM_DS41_EXPERT_HOTLIST: str | None = None
+    VLLM_DS41_EXPERT_HOTLIST_MODE: str = "pure"
+    VLLM_DS41_EXPERT_PREFILL_MODE: str = "expert"
+    VLLM_DS41_EXPERT_PREFILL_PROTECT_ROWS: int = 24
+    VLLM_DS41_EXPERT_SLOTS: int = 0
+    VLLM_DS41_EXPERT_STATIC_SLOTS: int = -1
+    VLLM_DS41_HEAD_DTYPE: Literal["float32", "model"] = "float32"
+    VLLM_DS41_IKET: str | None = None
+    VLLM_DS41_IKET_CACHE_DIR: str | None = None
+    VLLM_DS41_IKET_CTAS: int = 0
+    VLLM_DS41_IKET_GRANULARITY: Literal["fine", "phase"] = "fine"
+    VLLM_DS41_IKET_ITERS: int = 0
+    VLLM_DS41_IKET_PAYLOADS: bool = False
+    VLLM_DS41_IKET_SKIP: str = ""
+    VLLM_DS41_IKET_WARPS: int = 0
+    VLLM_DS41_PACKED_BF16_LM_HEAD: bool = False
+    VLLM_DSPARK_COMPACT_ROPE: bool = False
+    VLLM_DSPARK_DRAFT_KV_WINDOW: int = 0
+    VLLM_DSPARK_REPLICATE_MARKOV_W1: bool = False
+    VLLM_DSPARK_SHARD_MARKOV_HEAD: bool = False
+    VLLM_ENABLE_PCIE_ALLREDUCE: bool = False
+    VLLM_ENABLE_ROCE_ALLREDUCE: bool = False
+    VLLM_KV_CACHE_POISON: bool = False
+    VLLM_LATE_ADMISSION_LAYER: int = -1
+    VLLM_LM_HEAD_A16: bool = True
+    VLLM_MLA_CHUNKED_PREFILL_WORKSPACE_SIZE: int = 0
+    VLLM_PCIE_DMA_FP8: str | None = None
+    VLLM_PCIE_DMA_MIN_BYTES: str = "6MB"
+    VLLM_PCIE_ONESHOT_ALLREDUCE_MAX_SIZE: str = "84KB"
+    VLLM_PCIE_ONESHOT_FUSED_ADD_RMS_NORM_MAX_SIZE: str = "84KB"
+    VLLM_PCIE_TWOSHOT_ALLREDUCE_MAX_SIZE: str = "off"
+    VLLM_PP_SPARKNET_P2P: bool = False
+    VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS: bool = False
+    VLLM_SHARE_PYNCCL_COMMS: bool = False
+    VLLM_SINK_DETECTOR_CHECK_RANKS: bool = False
+    VLLM_SINK_DETECTOR_COLUMN: int | None = None
+    VLLM_SINK_DETECTOR_THRESHOLD: float | None = None
+    VLLM_SINK_REJECTION: bool | None = None
+    VLLM_SINK_REJECTION_MAX_RETRIES: int = 3
+    VLLM_STARTUP_HEARTBEAT_TIMEOUT_S: float = 120.0
+    VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    WEIGHTLESS_STEER_ALPHA: str | None = None
+    WEIGHTLESS_STEER_GENERATION_DEFAULTS: str | None = None
+    SPARK_DS41F_DSPARK_DEAD_ROWS_TAU: float | None = None
+    VLLM_DSV41_STRUCTURAL_DSML: bool = True
+    WEIGHTLESS_STEER_MODEL: str | None = None
+    WEIGHTLESS_STEER_PATH: str | None = None
+    VLLM_CACHE_DIR: str | None = None
+    VLLM_CONTAINER_CPUSET: str | None = None
+    VLLM_CUDA_PREALLOC_POOL_MIB: int = 0
+    VLLM_DS41_CARVEOUT_SCREEN_WQ: bool = True
+    VLLM_DS41_L2_PREFETCH: bool = True
+    VLLM_DS41_L2_PREFETCH_FFN_MB: float = 12.0
+    VLLM_DS41_L2_PREFETCH_NEXT_MB: float = 12.0
+    VLLM_DS41_L2_PREFETCH_WO_BANDS: str | None = None
+    VLLM_DS41_L2_PREFETCH_WO_MB: float = 15.0
+    VLLM_DUMMY_WEIGHT_ARENA: bool = False
+    VLLM_GREEDY_VERIFICATION: bool = True
+    VLLM_L2_PREFETCH_GRID: int = 1
+    VLLM_L2_PREFETCH_KERNELS: str = "tilelang"
+    VLLM_NATIVE_CACHE_DIR: str | None = None
+    VLLM_ROCE_CPU_AFFINITY: str | None = None
+    VLLM_SAMPLED_VERIFICATION: bool = True
+    VLLM_SSE_KEEPALIVE_INTERVAL_S: float = 0.0
+    VLLM_TILELANG_RUNNER_KERNELS: bool = True
+    VLLM_DEFAULT_MOE_BACKEND: str = "auto"
+    VLLM_PLE_CPU_OFFLOAD: bool = True
 
 
 def get_default_cache_root():
@@ -2459,6 +2533,192 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Spark DS4.1 / RoCE / direct-loader / GLP environment knobs
+    "VLLM_DFLASH_VOCAB_PARALLEL_DRAFT": lambda: (
+        os.getenv("VLLM_DFLASH_VOCAB_PARALLEL_DRAFT", "0") == "1"
+    ),
+    "VLLM_DS41_CED_REPLAY_WINDOW": lambda: int(
+        os.getenv("VLLM_DS41_CED_REPLAY_WINDOW", "128")
+    ),
+    "VLLM_DS41_EXPERT_CACHE_DIR": lambda: os.getenv("VLLM_DS41_EXPERT_CACHE_DIR")
+    or None,
+    "VLLM_DS41_EXPERT_DYNAMIC_SLOTS": lambda: int(
+        os.getenv("VLLM_DS41_EXPERT_DYNAMIC_SLOTS", "48")
+    ),
+    "VLLM_DS41_EXPERT_FAST_LOOKAHEAD": lambda: bool(
+        int(os.getenv("VLLM_DS41_EXPERT_FAST_LOOKAHEAD", "0"))
+    ),
+    "VLLM_DS41_EXPERT_HALF_LIFE": lambda: float(
+        os.getenv("VLLM_DS41_EXPERT_HALF_LIFE", "64.0")
+    ),
+    "VLLM_DS41_EXPERT_HOTLIST": lambda: os.getenv("VLLM_DS41_EXPERT_HOTLIST") or None,
+    "VLLM_DS41_EXPERT_HOTLIST_MODE": lambda: os.getenv(
+        "VLLM_DS41_EXPERT_HOTLIST_MODE", "pure"
+    ),
+    "VLLM_DS41_EXPERT_PREFILL_MODE": lambda: os.getenv(
+        "VLLM_DS41_EXPERT_PREFILL_MODE", "expert"
+    ),
+    "VLLM_DS41_EXPERT_PREFILL_PROTECT_ROWS": lambda: int(
+        os.getenv("VLLM_DS41_EXPERT_PREFILL_PROTECT_ROWS", "24")
+    ),
+    "VLLM_DS41_EXPERT_SLOTS": lambda: int(
+        os.getenv("VLLM_DS41_EXPERT_SLOTS", "0")
+    ),
+    "VLLM_DS41_EXPERT_STATIC_SLOTS": lambda: int(
+        os.getenv("VLLM_DS41_EXPERT_STATIC_SLOTS", "-1")
+    ),
+    "VLLM_DS41_HEAD_DTYPE": env_with_choices(
+        "VLLM_DS41_HEAD_DTYPE",
+        "float32",
+        ["float32", "model"],
+    ),
+    "VLLM_DS41_IKET": lambda: os.getenv("VLLM_DS41_IKET") or None,
+    "VLLM_DS41_IKET_CACHE_DIR": lambda: os.getenv("VLLM_DS41_IKET_CACHE_DIR") or None,
+    "VLLM_DS41_IKET_CTAS": lambda: int(os.getenv("VLLM_DS41_IKET_CTAS", "0")),
+    "VLLM_DS41_IKET_GRANULARITY": lambda: os.getenv(
+        "VLLM_DS41_IKET_GRANULARITY", "fine"
+    ),
+    "VLLM_DS41_IKET_ITERS": lambda: int(os.getenv("VLLM_DS41_IKET_ITERS", "0")),
+    "VLLM_DS41_IKET_PAYLOADS": lambda: bool(
+        int(os.getenv("VLLM_DS41_IKET_PAYLOADS", "0"))
+    ),
+    "VLLM_DS41_IKET_SKIP": lambda: os.getenv("VLLM_DS41_IKET_SKIP", ""),
+    "VLLM_DS41_IKET_WARPS": lambda: int(os.getenv("VLLM_DS41_IKET_WARPS", "0")),
+    "VLLM_DS41_PACKED_BF16_LM_HEAD": lambda: bool(
+        int(os.getenv("VLLM_DS41_PACKED_BF16_LM_HEAD", "0"))
+    ),
+    "VLLM_DSPARK_COMPACT_ROPE": lambda: bool(
+        int(os.getenv("VLLM_DSPARK_COMPACT_ROPE", "0"))
+    ),
+    "VLLM_DSPARK_DRAFT_KV_WINDOW": lambda: int(
+        os.getenv("VLLM_DSPARK_DRAFT_KV_WINDOW", "0")
+    ),
+    "VLLM_DSPARK_REPLICATE_MARKOV_W1": lambda: bool(
+        int(os.getenv("VLLM_DSPARK_REPLICATE_MARKOV_W1", "0"))
+    ),
+    "VLLM_DSPARK_SHARD_MARKOV_HEAD": lambda: bool(
+        int(os.getenv("VLLM_DSPARK_SHARD_MARKOV_HEAD", "0"))
+    ),
+    "VLLM_ENABLE_PCIE_ALLREDUCE": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_PCIE_ALLREDUCE", "0"))
+    ),
+    "VLLM_ENABLE_ROCE_ALLREDUCE": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_ROCE_ALLREDUCE", "0"))
+    ),
+    "VLLM_KV_CACHE_POISON": lambda: bool(int(os.getenv("VLLM_KV_CACHE_POISON", "0"))),
+    "VLLM_LATE_ADMISSION_LAYER": lambda: int(
+        os.getenv("VLLM_LATE_ADMISSION_LAYER", "-1")
+    ),
+    "VLLM_LM_HEAD_A16": lambda: bool(int(os.getenv("VLLM_LM_HEAD_A16", "1"))),
+    "VLLM_MLA_CHUNKED_PREFILL_WORKSPACE_SIZE": lambda: int(
+        os.getenv("VLLM_MLA_CHUNKED_PREFILL_WORKSPACE_SIZE", "0")
+    ),
+    "VLLM_PCIE_DMA_FP8": lambda: os.getenv("VLLM_PCIE_DMA_FP8"),
+    "VLLM_PCIE_DMA_MIN_BYTES": lambda: os.getenv("VLLM_PCIE_DMA_MIN_BYTES", "6MB"),
+    "VLLM_PCIE_ONESHOT_ALLREDUCE_MAX_SIZE": lambda: os.getenv(
+        "VLLM_PCIE_ONESHOT_ALLREDUCE_MAX_SIZE", "84KB"
+    ),
+    "VLLM_PCIE_ONESHOT_FUSED_ADD_RMS_NORM_MAX_SIZE": lambda: os.getenv(
+        "VLLM_PCIE_ONESHOT_FUSED_ADD_RMS_NORM_MAX_SIZE", "84KB"
+    ),
+    "VLLM_PCIE_TWOSHOT_ALLREDUCE_MAX_SIZE": lambda: os.getenv(
+        "VLLM_PCIE_TWOSHOT_ALLREDUCE_MAX_SIZE", "off"
+    ),
+    "VLLM_PP_SPARKNET_P2P": lambda: bool(int(os.getenv("VLLM_PP_SPARKNET_P2P", "0"))),
+    "VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS": lambda: (
+        os.getenv("VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS", "0") == "1"
+    ),
+    "VLLM_SHARE_PYNCCL_COMMS": lambda: bool(
+        int(os.getenv("VLLM_SHARE_PYNCCL_COMMS", "0"))
+    ),
+    "VLLM_SINK_DETECTOR_CHECK_RANKS": lambda: bool(
+        int(os.getenv("VLLM_SINK_DETECTOR_CHECK_RANKS", "0"))
+    ),
+    "VLLM_SINK_DETECTOR_COLUMN": lambda: maybe_convert_int(
+        os.getenv("VLLM_SINK_DETECTOR_COLUMN", None)
+    ),
+    "VLLM_SINK_DETECTOR_THRESHOLD": lambda: (
+        float(os.environ["VLLM_SINK_DETECTOR_THRESHOLD"])
+        if "VLLM_SINK_DETECTOR_THRESHOLD" in os.environ
+        else None
+    ),
+    "VLLM_SINK_REJECTION": lambda: maybe_convert_bool(
+        os.getenv("VLLM_SINK_REJECTION", None)
+    ),
+    "VLLM_SINK_REJECTION_MAX_RETRIES": lambda: int(
+        os.getenv("VLLM_SINK_REJECTION_MAX_RETRIES", "3")
+    ),
+    "VLLM_STARTUP_HEARTBEAT_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_STARTUP_HEARTBEAT_TIMEOUT_S", "120")
+    ),
+    "VLLM_USE_V2_MODEL_RUNNER": lambda: maybe_convert_bool(
+        os.getenv("VLLM_USE_V2_MODEL_RUNNER", None)
+    ),
+    "WEIGHTLESS_STEER_ALPHA": lambda: os.getenv("WEIGHTLESS_STEER_ALPHA") or None,
+    "WEIGHTLESS_STEER_GENERATION_DEFAULTS": lambda: (
+        os.getenv("WEIGHTLESS_STEER_GENERATION_DEFAULTS") or None
+    ),
+    "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU": lambda: (
+        float(os.environ["SPARK_DS41F_DSPARK_DEAD_ROWS_TAU"])
+        if "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU" in os.environ
+        else 0.0
+    ),
+    "VLLM_DSV41_STRUCTURAL_DSML": lambda: (
+        os.environ.get("VLLM_DSV41_STRUCTURAL_DSML", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "WEIGHTLESS_STEER_MODEL": lambda: os.getenv("WEIGHTLESS_STEER_MODEL") or None,
+    "WEIGHTLESS_STEER_PATH": lambda: os.getenv("WEIGHTLESS_STEER_PATH") or None,
+    "VLLM_CACHE_DIR": lambda: os.getenv("VLLM_CACHE_DIR") or None,
+    "VLLM_CONTAINER_CPUSET": lambda: os.getenv("VLLM_CONTAINER_CPUSET") or None,
+    "VLLM_CUDA_PREALLOC_POOL_MIB": lambda: int(
+        os.getenv("VLLM_CUDA_PREALLOC_POOL_MIB", "0")
+    ),
+    "VLLM_DS41_CARVEOUT_SCREEN_WQ": lambda: (
+        os.getenv("VLLM_DS41_CARVEOUT_SCREEN_WQ", "1") == "1"
+    ),
+    "VLLM_DS41_L2_PREFETCH": lambda: (
+        os.getenv("VLLM_DS41_L2_PREFETCH", "1") == "1"
+    ),
+    "VLLM_DS41_L2_PREFETCH_FFN_MB": lambda: float(
+        os.getenv("VLLM_DS41_L2_PREFETCH_FFN_MB", "12.0")
+    ),
+    "VLLM_DS41_L2_PREFETCH_NEXT_MB": lambda: float(
+        os.getenv("VLLM_DS41_L2_PREFETCH_NEXT_MB", "12.0")
+    ),
+    "VLLM_DS41_L2_PREFETCH_WO_BANDS": lambda: (
+        os.getenv("VLLM_DS41_L2_PREFETCH_WO_BANDS") or None
+    ),
+    "VLLM_DS41_L2_PREFETCH_WO_MB": lambda: float(
+        os.getenv("VLLM_DS41_L2_PREFETCH_WO_MB", "15.0")
+    ),
+    "VLLM_DUMMY_WEIGHT_ARENA": lambda: (
+        os.getenv("VLLM_DUMMY_WEIGHT_ARENA", "0") == "1"
+    ),
+    "VLLM_GREEDY_VERIFICATION": lambda: (
+        os.getenv("VLLM_GREEDY_VERIFICATION", "1") == "1"
+    ),
+    "VLLM_L2_PREFETCH_GRID": lambda: int(os.getenv("VLLM_L2_PREFETCH_GRID", "1")),
+    "VLLM_L2_PREFETCH_KERNELS": lambda: os.getenv(
+        "VLLM_L2_PREFETCH_KERNELS", "tilelang"
+    ),
+    "VLLM_NATIVE_CACHE_DIR": lambda: os.getenv("VLLM_NATIVE_CACHE_DIR") or None,
+    "VLLM_ROCE_CPU_AFFINITY": lambda: os.getenv("VLLM_ROCE_CPU_AFFINITY") or None,
+    "VLLM_SAMPLED_VERIFICATION": lambda: (
+        os.getenv("VLLM_SAMPLED_VERIFICATION", "1") == "1"
+    ),
+    "VLLM_SSE_KEEPALIVE_INTERVAL_S": lambda: float(
+        os.getenv("VLLM_SSE_KEEPALIVE_INTERVAL_S", "0")
+    ),
+    "VLLM_TILELANG_RUNNER_KERNELS": lambda: (
+        os.getenv("VLLM_TILELANG_RUNNER_KERNELS", "1") == "1"
+    ),
+    "VLLM_DEFAULT_MOE_BACKEND": lambda: os.getenv(
+        "VLLM_DEFAULT_MOE_BACKEND", "auto"
+    ),
+    "VLLM_PLE_CPU_OFFLOAD": lambda: bool(
+        int(os.getenv("VLLM_PLE_CPU_OFFLOAD", "1"))
+    ),
 }
 
 
@@ -2542,6 +2802,16 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
+        "VLLM_SINK_DETECTOR_THRESHOLD",
+        "VLLM_SINK_REJECTION_MAX_RETRIES",
+        "VLLM_SINK_DETECTOR_CHECK_RANKS",
+        "VLLM_CACHE_DIR",
+        "VLLM_NATIVE_CACHE_DIR",
+        "VLLM_CONTAINER_CPUSET",
+        "VLLM_ROCE_CPU_AFFINITY",
+        "VLLM_CUDA_PREALLOC_POOL_MIB",
+        "VLLM_SSE_KEEPALIVE_INTERVAL_S",
+        "VLLM_DUMMY_WEIGHT_ARENA",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

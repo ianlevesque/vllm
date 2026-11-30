@@ -963,6 +963,7 @@ class CompilationConfig:
     model code, e.g., Attention, FusedMOE when dp_size>1."""
 
     static_all_moe_layers: list[str] = field(default_factory=list, init=False)
+    uses_legacy_cudagraph_sizes: bool = field(default=False, repr=False)
     """The names of all the MOE layers in the model
     """
 
@@ -1016,6 +1017,7 @@ class CompilationConfig:
             "disabled_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
+            "uses_legacy_cudagraph_sizes",
         }
 
         return get_compile_factors(self, ignored_factors)
@@ -1028,6 +1030,7 @@ class CompilationConfig:
             "compilation_time": True,
             "encoder_compilation_time": True,
             "traced_files": True,
+            "uses_legacy_cudagraph_sizes": True,
             "inductor_compile_config": {
                 "post_grad_custom_post_pass": True,
             },

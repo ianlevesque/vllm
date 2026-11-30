@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import Field, field_validator
 
+import vllm.envs as envs
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 
@@ -138,6 +139,7 @@ MoEBackend = Literal[
     "flashinfer_moe_ep_cutedsl",
     "flashinfer_b12x",
     "b12x",
+    "tilelang",
     "flashinfer_moe_ep_mega_deep_gemm",
     "marlin",
     "humming",
@@ -262,6 +264,7 @@ LinearBackend = Literal[
     "flashinfer_cudnn",
     "flashinfer_b12x",
     "b12x",
+    "tilelang",
     "marlin",
     "humming",
     "triton",
@@ -329,7 +332,10 @@ class KernelConfig:
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
 
-    moe_backend: MoEBackend = "auto"
+    moe_backend: MoEBackend = Field(
+        default_factory=lambda: envs.VLLM_DEFAULT_MOE_BACKEND,
+        validate_default=True,
+    )
     """Backend for MoE expert computation kernels. Available options:
 
     - "auto": Automatically select the best backend based on model and hardware

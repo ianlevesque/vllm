@@ -104,6 +104,7 @@ TokenizerMode = Literal[
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
+    "deepseek_v41",
     "inkling",
     "kimi_k3",
     "cohere",
@@ -1670,10 +1671,24 @@ class ModelConfig:
         if cls is not None:
             cls.verify_and_update_model_config(self)
 
+    def _update_model_config_for_parallelism(
+        self, parallel_config: ParallelConfig
+    ) -> None:
+        architecture = getattr(self, "architecture", None)
+        if architecture is None:
+            return
+
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+        config = MODELS_CONFIG_MAP.get(architecture)
+        if config is not None:
+            config.update_model_config_for_parallelism(self, parallel_config)
+
     def verify_with_parallel_config(
         self,
         parallel_config: ParallelConfig,
     ) -> None:
+        ModelConfig._update_model_config_for_parallelism(self, parallel_config)
         if parallel_config.enable_hc_sp and parallel_config.tensor_parallel_size > 1:
             if not current_platform.is_cuda_alike():
                 raise ValueError("--enable-hc-sp currently requires CUDA or ROCm")

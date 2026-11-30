@@ -572,6 +572,7 @@ class EngineArgs:
         ParallelConfig.max_parallel_loading_workers
     )
     block_size: int | None = None
+    swa_block_size: Literal[32, 64, 128] | None = CacheConfig.swa_block_size
     enable_prefix_caching: bool | None = None
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
@@ -593,6 +594,10 @@ class EngineArgs:
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
+    align_prefill_chunks: bool = SchedulerConfig.align_prefill_chunks
+    max_parallel_prefills: int | str | None = SchedulerConfig.max_parallel_prefills
+    prefill_yield: str = SchedulerConfig.prefill_yield
+    prefill_yield_limit_s: float = SchedulerConfig.prefill_yield_limit_s
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
@@ -1390,6 +1395,11 @@ class EngineArgs:
             description=CacheConfig.__doc__,
         )
         cache_group.add_argument("--block-size", **cache_kwargs["block_size"])
+        swa_kwargs = cache_kwargs["swa_block_size"].copy()
+        swa_kwargs["choices"] = [
+            None if value == "None" else value for value in swa_kwargs["choices"]
+        ]
+        cache_group.add_argument("--swa-block-size", **swa_kwargs)
         cache_group.add_argument(
             "--gpu-memory-utilization",
             "--device-memory-utilization",
@@ -1781,6 +1791,27 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--long-prefill-token-threshold",
             **scheduler_kwargs["long_prefill_token_threshold"],
+        )
+        scheduler_group.add_argument(
+            "--align-prefill-chunks",
+            **scheduler_kwargs["align_prefill_chunks"],
+        )
+        max_parallel_prefills_kwargs = scheduler_kwargs["max_parallel_prefills"]
+        max_parallel_prefills_kwargs.pop("choices", None)
+        max_parallel_prefills_kwargs["type"] = (
+            lambda v: v if v == "auto" else int(v)
+        )
+        scheduler_group.add_argument(
+            "--max-parallel-prefills",
+            **max_parallel_prefills_kwargs,
+        )
+        scheduler_group.add_argument(
+            "--prefill-yield",
+            **scheduler_kwargs["prefill_yield"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-yield-limit-s",
+            **scheduler_kwargs["prefill_yield_limit_s"],
         )
         scheduler_group.add_argument(
             "--long-prefill-token-threshold-adaptive",
@@ -2331,6 +2362,7 @@ class EngineArgs:
 
         cache_config = CacheConfig(
             block_size=self.block_size,  # type: ignore[arg-type]
+            swa_block_size=self.swa_block_size,
             gpu_memory_utilization=self.gpu_memory_utilization,
             kv_cache_memory_bytes=self.kv_cache_memory_bytes,
             enable_extensible_kv_cache=self.enable_extensible_kv_cache,  # type: ignore[arg-type]
@@ -2709,6 +2741,10 @@ class EngineArgs:
             policy=self.scheduling_policy,
             scheduler_cls=self.scheduler_cls,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
+            align_prefill_chunks=self.align_prefill_chunks,
+            max_parallel_prefills=self.max_parallel_prefills,
+            prefill_yield=self.prefill_yield,
+            prefill_yield_limit_s=self.prefill_yield_limit_s,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),

@@ -709,6 +709,27 @@ class VllmConfig:
         return speculative_config.speculator_config.num_scheduled_spec_tokens
 
     @property
+    def num_verification_tokens(self) -> int:
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.num_speculative_tokens is not None
+        ):
+            return getattr(
+                self.speculative_config,
+                "num_verification_tokens",
+                self.speculative_config.num_speculative_tokens,
+            )
+        return self.num_speculative_tokens
+
+    @property
+    def max_decode_rows(self) -> int:
+        return (
+            self.scheduler_config.max_num_seqs * self.uniform_decode_query_len
+            + self.num_verification_tokens
+            - self.num_speculative_tokens
+        )
+
+    @property
     def num_lookahead_tokens(self) -> int:
         """KV slots to reserve past the tokens the target model is scheduled for.
 
@@ -848,7 +869,17 @@ class VllmConfig:
             self.scheduler_config.max_num_batched_tokens,
             self.compilation_config.max_decode_cudagraph_capture_tokens
             or max_requests * decode_query_len,
+            self.compilation_config.max_cudagraph_capture_size
+            or max_requests * decode_query_len,
         )
+        if getattr(self.compilation_config, "uses_legacy_cudagraph_sizes", False):
+            return [
+                s
+                for s in (
+                    self.compilation_config.prefill_cudagraph_capture_token_sizes or ()
+                )
+                if 1 <= s <= max_tokens
+            ]
         return validate_cudagraph_capture_grid(
             current_platform.get_varlen_decode_cudagraph_capture_grid(
                 max_tokens, self.performance_mode == "interactivity"
@@ -878,6 +909,12 @@ class VllmConfig:
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
         text_config = getattr(model_config, "hf_text_config", None)
         architectures.update(getattr(text_config, "architectures", None) or ())
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and "DeepseekV41ForCausalLM" in architectures
+        ):
+            return False
         return bool(architectures & default_breakable_cudagraph_architectures())
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
@@ -2117,6 +2154,22 @@ class VllmConfig:
             else:
                 self.compilation_config.cudagraph_num_of_warmups = 1
 
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.copy_drafts is not None
+                and not (
+                    self.scheduler_config.async_scheduling
+
+                )
+            ):
+                logger.info_once(
+                    "Copy drafts are off: they need async scheduling on the V2 "
+                    "model runner; DSpark drafts alone."
+                )
+                self.speculative_config.copy_drafts = None
+            if self.speculative_config is not None:
+                self._fit_copy_decode_rows()
+                self._fit_copy_capture_sizes()
             self._set_cudagraph_sizes()
 
         else:
@@ -2519,6 +2572,61 @@ class VllmConfig:
                     )
                     self.scheduler_config.max_num_active_seqs = max_draft_seqs
 
+    def _fit_copy_decode_rows(self) -> None:
+        scheduler = self.scheduler_config
+        uniform_rows = scheduler.max_num_seqs * self.uniform_decode_query_len
+        threshold = scheduler.long_prefill_token_threshold
+        budget = scheduler.max_num_batched_tokens
+        if not (
+            scheduler.align_prefill_chunks
+            and threshold > 0
+            and threshold + uniform_rows <= budget < threshold + self.max_decode_rows
+        ):
+            return
+        widened = threshold + self.max_decode_rows
+        scheduler.max_num_batched_tokens = widened
+        if scheduler.max_num_scheduled_tokens == budget:
+            scheduler.max_num_scheduled_tokens = widened
+        if scheduler.max_num_encoder_input_tokens == budget:
+            scheduler.max_num_encoder_input_tokens = widened
+        if scheduler.encoder_cache_size == budget:
+            scheduler.encoder_cache_size = widened
+        logger.info_once(
+            "Copy drafts widen max_num_batched_tokens from %d to %d: an aligned "
+            "%d-token prefill chunk beside %d decode rows.",
+            budget,
+            widened,
+            threshold,
+            self.max_decode_rows,
+        )
+
+    def _fit_copy_capture_sizes(self) -> None:
+        compilation = self.compilation_config
+        uniform_rows = (
+            self.scheduler_config.max_num_seqs * self.uniform_decode_query_len
+        )
+        rows = self.max_decode_rows
+        sizes = compilation.cudagraph_capture_sizes
+        largest = compilation.max_cudagraph_capture_size
+        if largest is None and sizes:
+            largest = max(sizes)
+        if rows <= uniform_rows or largest != uniform_rows:
+            return
+        compilation.max_cudagraph_capture_size = rows
+        if compilation.max_decode_cudagraph_capture_tokens is None:
+            compilation.max_decode_cudagraph_capture_tokens = rows
+        if sizes:
+            compilation.cudagraph_capture_sizes = [
+                *sizes,
+                *range(uniform_rows // 8 * 8 + 8, rows, 8),
+                rows,
+            ]
+        logger.info_once(
+            "Copy drafts widen the CUDA-graph capture range from %d to %d rows.",
+            uniform_rows,
+            rows,
+        )
+
     def _set_cudagraph_sizes(self):
         """VLLM defines the default candidate list of batch sizes for CUDA graph
         capture as:
@@ -2779,6 +2887,13 @@ class VllmConfig:
                 max_prefill_tokens,
                 decode_sizes,
                 max_decode_requests,
+            )
+        )
+        compilation_config.uses_legacy_cudagraph_sizes = bool(
+            legacy_sizes
+            and (
+                not uses_split_sizes
+                or compilation_config.uses_legacy_cudagraph_sizes
             )
         )
         if legacy_sizes and not uses_split_sizes:
@@ -3501,7 +3616,10 @@ class VllmConfig:
                 "Adaptive verification is not currently compatible with LoRA"
             )
 
-        if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
+        if (
+            not self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and getattr(spec_config, "adaptive_verification_row_cost", 0.02) is None
+        ):
             raise ValueError(
                 "Adaptive verification requires full CUDA graphs. Use cudagraph "
                 "mode FULL, FULL_DECODE_ONLY, or FULL_AND_PIECEWISE, or disable "
@@ -3509,7 +3627,9 @@ class VllmConfig:
             )
 
         cudagraph_mode = self.compilation_config.cudagraph_mode
-        decode_sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
+        decode_sizes = getattr(
+            self.compilation_config, "decode_cudagraph_capture_request_sizes", None
+        )
         if (
             decode_sizes is not None
             and not decode_sizes
@@ -3524,14 +3644,13 @@ class VllmConfig:
                 "kv_producer instance, which never verifies drafts)."
             )
 
-        if self.parallel_config.pipeline_parallel_size > 1:
-            # Cost curves and confidences currently only exist on the last PP rank;
-            # earlier ranks would diverge on the trimmed batch shape.
-            # TODO: we should be able to support adaptive verification with PP by
-            # broadcasting the cost curves and confidences to all ranks.
+        if (
+            self.parallel_config.pipeline_parallel_size > 1
+            and getattr(spec_config, "adaptive_verification_row_cost", None) is None
+        ):
             raise ValueError(
-                "Adaptive verification is not currently compatible "
-                "with pipeline parallelism"
+                "Adaptive verification with pipeline parallelism requires a "
+                "pinned adaptive_verification_row_cost"
             )
 
     def _validate_batch_sharded_sampling(self) -> None:
@@ -3807,6 +3926,48 @@ class VllmConfig:
                 "Attention) backends. Please use a different --kv-cache-dtype "
                 "(e.g., 'fp8', 'auto', or 'nvfp4_ds_mla' with a sparse MLA "
                 "backend) for MLA models such as DeepSeek."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_swa_block_size(self) -> "VllmConfig":
+        model_config = self.model_config
+        if model_config is None:
+            return self
+        speculative = self.speculative_config
+        if speculative is not None and model_config is speculative.draft_model_config:
+            model_config = speculative.target_model_config
+        cache_config = self.cache_config
+        if model_config.architecture != "DeepseekV41ForCausalLM":
+            if cache_config.swa_block_size is not None:
+                raise ValueError(
+                    "--swa-block-size is only supported by native DeepSeek V4.1"
+                )
+            return self
+        if not cache_config.user_specified_block_size:
+            cache_config.block_size = CacheConfig.DEFAULT_DS41_BLOCK_SIZE
+        swa_block_size = (
+            cache_config.swa_block_size or CacheConfig.DEFAULT_DS41_SWA_BLOCK_SIZE
+        )
+        prefix_unit = cache_config.prefix_match_unit
+        if (
+            cache_config.enable_prefix_caching
+            and prefix_unit is not None
+            and swa_block_size % prefix_unit != 0
+        ):
+            raise ValueError(
+                f"SWA block size ({swa_block_size}) must be divisible by "
+                f"--prefix-match-unit ({prefix_unit})"
+            )
+        if (cache_config.block_size, swa_block_size) not in ((128, 64), (256, 128)):
+            logger.warning_once(
+                "DeepSeek V4.1 cache geometry is %d/%d (main/SWA). "
+                "This is outside the recommended 256/128 and 128/64 layouts "
+                "and may waste KV cache capacity. Consider --block-size 256 "
+                "--swa-block-size 128, or --block-size 128 --swa-block-size 64. "
+                "The configured sizes are preserved.",
+                cache_config.block_size,
+                swa_block_size,
             )
         return self
 

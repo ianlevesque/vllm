@@ -302,3 +302,29 @@ def _patch_inductor_pattern_matcher() -> None:
 # https://github.com/pytorch/pytorch/pull/196013.
 if not is_torch_equal_or_newer("2.16.0.dev"):
     _patch_inductor_pattern_matcher()
+
+
+def _fill_defaults_one_read(schema, args, kwargs):
+    """torch._library.utils.fill_defaults, reading ``schema.arguments`` once."""
+    new_args = []
+    new_kwargs = {}
+    for i, info in enumerate(schema.arguments):
+        if info.kwarg_only:
+            if info.name in kwargs:
+                new_kwargs[info.name] = kwargs[info.name]
+            else:
+                new_kwargs[info.name] = info.default_value
+        elif i < len(args):
+            new_args.append(args[i])
+        else:
+            new_args.append(info.default_value)
+    return tuple(new_args), new_kwargs
+
+
+def _patch_custom_op_fill_defaults() -> None:
+    import torch._library.utils as library_utils
+
+    library_utils.fill_defaults = _fill_defaults_one_read
+
+
+_patch_custom_op_fill_defaults()

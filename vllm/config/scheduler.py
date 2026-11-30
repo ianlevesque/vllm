@@ -20,6 +20,9 @@ RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
 
 
+PrefillYield = Literal["off", "short"]
+
+
 @config
 class SchedulerConfig:
     """Scheduler configuration."""
@@ -102,6 +105,8 @@ class SchedulerConfig:
     """
 
     long_prefill_token_threshold: int = Field(default=0, ge=0)
+    max_parallel_prefills: int | Literal["auto"] | None = None
+    align_prefill_chunks: bool = False
     """For chunked prefill, a request is considered long if the prompt is
     longer than this number of tokens. 0 disables the cap (default).
     Ignored when chunked prefill is disabled.
@@ -272,6 +277,8 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    prefill_yield: PrefillYield = "off"
+    prefill_yield_limit_s: float = Field(default=10.0, gt=0)
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -394,6 +401,16 @@ class SchedulerConfig:
             logger.info_once(
                 "Chunked prefill is enabled with max_num_batched_tokens=%d.",
                 self.max_num_batched_tokens,
+            )
+
+        if self.prefill_yield != "off" and (
+            (self.max_parallel_prefills not in (None, 0, 1))
+            or getattr(self, "prefill_compute_share", None) is not None
+            or getattr(self, "prefill_schedule_interval", 1) > 1
+        ):
+            raise ValueError(
+                "prefill_yield replaces prefill lanes, compute sharing and the "
+                "prefill schedule interval; set none of them with it"
             )
 
         self.verify_max_model_len(max_model_len)

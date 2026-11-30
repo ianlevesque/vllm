@@ -115,7 +115,7 @@ class ObservabilityConfig:
     step to only one of the API servers, so the stat loggers of any one
     server receive only part of the iterations."""
 
-    jit_monitor_mode: Literal["warn", "error"] = "warn"
+    jit_monitor_mode: Literal["off", "warn", "error"] = "warn"
     """How to handle post-warmup JIT compilation events."""
 
     jit_monitor_verbose: bool = False

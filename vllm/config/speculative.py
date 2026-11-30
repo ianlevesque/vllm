@@ -438,6 +438,58 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 
 
 @config
+class CopyDraftsConfig:
+    """Copy drafts beside DSpark: a request's own earlier text proposes the tokens
+    that follow the longest suffix match of its context.
+
+    Each step, a request whose context ends with the same ``min_match`` tokens
+    (or 2, 4, ... times as many, up to ``MAX_LEVEL``) as an earlier position of
+    its own prompt and output is offered a continuation in place of DSpark's
+    drafts. Among equally strong matches prefer a full lookahead, then recency;
+    if only short continuations exist, take the longest available. DSpark drafts
+    everywhere else.
+    The search reads only the request's own history: nothing is shared between
+    requests. Drafts never change what is committed, only how many tokens a
+    step verifies.
+
+    Not an option: DSpark with greedy drafts and adaptive verification always
+    copies, at these defaults (``SpeculativeConfig.copy_drafts``). The fields
+    parametrize the kernels and their tests."""
+
+    MAX_LEVEL = 256
+    """The longest suffix compared: a match of 256 tokens ranks above every
+    shorter one, and longer matches rank as 256."""
+
+    min_match: int = Field(default=16, ge=1)
+    """The shortest suffix that proposes a copy."""
+
+    max_drafts: int = Field(default=16, ge=1)
+    """The most copy drafts a step verifies for one request: the verification
+    lookahead, which every buffer a verified row touches is sized for."""
+
+    initial_drafts: int = Field(default=8, ge=1)
+    """A copy's first proposal offers at most this many drafts; each step whose
+    copy drafts were all accepted doubles it, up to ``max_drafts``, and a
+    rejected copy draft returns it here."""
+
+    def levels(self) -> tuple[int, ...]:
+        """The suffix lengths compared, shortest first: ``min_match`` doubling
+        up to ``MAX_LEVEL``."""
+        out = []
+        level = self.min_match
+        while level <= self.MAX_LEVEL:
+            out.append(level)
+            level *= 2
+        return tuple(out)
+
+    def compute_hash(self) -> str:
+        from vllm.utils.hashing import safe_hash
+
+        factors = [self.min_match, self.max_drafts, self.initial_drafts]
+        return safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
@@ -625,9 +677,29 @@ class SpeculativeConfig:
     synthetic_acceptance_rates. Only valid when rejection_sample_method is 'synthetic'.
     Mutually exclusive with synthetic_acceptance_rates."""
 
+    copy_drafts: CopyDraftsConfig | None = field(default=None, init=False)
+    """Copy drafts from the request's own history beside DSpark."""
+
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+
+    adaptive_verification_row_cost: float = Field(default=0.02, gt=0.0, lt=1.0)
+    """One verification row's cost as a fraction of a step's fixed cost."""
+
+    adaptive_verification_single_req_row_cost_scale: float = Field(
+        default=2.5, gt=0.0
+    )
+    """Scale applied to adaptive_verification_row_cost for single-request DSpark."""
+
+    adaptive_verification_high_row_cost_scale: float = Field(default=0.65, gt=0.0)
+    """Marginal row-cost multiplier above HIGH_ROW_COST_KNEE (16 rows)."""
+
+    adaptive_verification_wide_row_cost_knee: int = Field(default=32, ge=16)
+    """Row threshold separating the high-row band from the wide-row band."""
+
+    adaptive_verification_wide_row_cost_scale: float = Field(default=0.50, gt=0.0)
+    """Marginal row-cost multiplier above adaptive_verification_wide_row_cost_knee."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
@@ -754,6 +826,11 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "adaptive_verification_row_cost",
+            "adaptive_verification_single_req_row_cost_scale",
+            "adaptive_verification_high_row_cost_scale",
+            "adaptive_verification_wide_row_cost_knee",
+            "adaptive_verification_wide_row_cost_scale",
             "draft_sample_method",
             "dspark_draft_topk",
             "xpress_topc",
@@ -1552,6 +1629,32 @@ class SpeculativeConfig:
                 self.enable_adaptive_verification = False
                 self.num_speculative_tokens_per_batch_size = None
 
+        for field_name, default_value in (
+            ("adaptive_verification_row_cost", 0.02),
+            ("adaptive_verification_single_req_row_cost_scale", 2.5),
+            ("adaptive_verification_high_row_cost_scale", 0.65),
+            ("adaptive_verification_wide_row_cost_knee", 32),
+            ("adaptive_verification_wide_row_cost_scale", 0.50),
+        ):
+            if getattr(self, field_name) != default_value and (
+                self.method != "dspark" or not self.enable_adaptive_verification
+            ):
+                raise ValueError(
+                    f"{field_name} requires DSpark adaptive verification"
+                )
+
+        if (
+            self.method == "dspark"
+            and self.enable_adaptive_verification
+            and self.draft_sample_method == "greedy"
+        ):
+            self.copy_drafts = CopyDraftsConfig(
+                max_drafts=max(
+                    CopyDraftsConfig().max_drafts,
+                    int(self.num_speculative_tokens or 0),
+                )
+            )
+
         if (
             config_cls.adaptive_verification_uses_draft_logits
             and self.enable_adaptive_verification
@@ -2069,6 +2172,21 @@ class SpeculativeConfig:
                     f"Using models with different tokenizers can cause out-of-bounds "
                     f"errors during speculative decoding."
                 )
+
+    def compute_hash(self) -> str:
+        from vllm.config.utils import hash_factors
+
+        factors = self.compile_factors()
+        if self.copy_drafts is not None:
+            factors["copy_drafts"] = self.copy_drafts.compute_hash()
+        return hash_factors(factors)
+
+    @property
+    def num_verification_tokens(self) -> int:
+        n = int(self.num_speculative_tokens or 0)
+        if self.copy_drafts is None:
+            return n
+        return max(n, self.copy_drafts.max_drafts)
 
     @property
     def max_num_new_slots_for_drafting(self) -> int:

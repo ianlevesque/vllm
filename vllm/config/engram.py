@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
 
+import vllm.envs as envs
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 
 if TYPE_CHECKING:
@@ -43,11 +44,18 @@ def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
 class EngramConfig:
     """Configuration for Engram embedding storage and sharding."""
 
-    cpu_offload: bool = True
+    cpu_offload: bool = Field(default_factory=lambda: envs.VLLM_PLE_CPU_OFFLOAD)
     """Store embedding weights in host memory. NVLink peer groups use local
     Grace host memory when enabled and HBM when disabled."""
 
     disk_offload: bool = False
+    table_memory: Literal["device", "ram", "disk"] = "device"
+    """Native V4.1 table storage: resident CUDA rows, mapped pinned host RAM,
+    or SSD io_uring staging."""
+    projection_tp: bool = False
+    """Shard Engram WKV output columns over TP and gather the BF16 result."""
+    disk_resident_scales: bool = False
+    """Compatibility knob (must be False; disk reader reads scales from disk)."""
     """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
@@ -106,6 +114,8 @@ class EngramConfig:
     NIC's address-translation cache on nearly every row, which can make large
     fetches several times slower."""
 
+    _preflighted_ram_bytes: int | None = Field(default=None, init=False, repr=False)
+
     peer_group_store: str | None = None
     """File through which a peer group's engines meet once at startup. Required
     with `peer_group_size`: the same path for every engine, reachable by all of
@@ -113,6 +123,10 @@ class EngramConfig:
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.disk_resident_scales:
+            raise ValueError(
+                "disk_resident_scales was removed: the disk reader reads scales from disk"
+            )
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -142,7 +156,9 @@ class EngramConfig:
             )
         return self
 
-    def verify_model_config(self, model_config: "ModelConfig | None") -> None:
+    def verify_model_config(
+        self, model_config: "ModelConfig | None", tp_size: int = 1
+    ) -> None:
         """Reject Engram configuration for models without n-gram embeddings."""
         field = (
             _NGRAM_LAYER_FIELDS.get(model_config.architecture)
@@ -181,6 +197,29 @@ class EngramConfig:
                     "Qwen4Exp Engram pool is incompatible with disk_offload "
                     "and embedding_across_dp"
                 )
+        if self.table_memory == "ram" and field == "engram_layer_ids":
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda():
+                from vllm.model_executor.model_loader import weight_utils
+
+                num_embeddings = (
+                    getattr(model_config.hf_text_config, "engram_num_embeddings", ())
+                    or ()
+                )
+                table_bytes = sum(
+                    ((int(n) + tp_size - 1) // tp_size) * tp_size * 264
+                    for n in num_embeddings
+                )
+                if self._preflighted_ram_bytes != table_bytes:
+                    avail = weight_utils._get_available_ram_bytes()
+                    required = (4 << 30) + table_bytes
+                    if avail < required:
+                        raise ValueError(
+                            f"Insufficient RAM for table_memory='ram': "
+                            f"need {required} bytes, available {avail} bytes"
+                        )
+                    self._preflighted_ram_bytes = table_bytes
 
     def resolve_dp_shared_memory(
         self,
@@ -252,5 +291,16 @@ class EngramConfig:
         # The store only matters at startup; a per-launch path must not
         # invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {
+                "peer_group_store",
+                "peer_group_rdma_inflight",
+                "disk_resident_scales",
+                "_preflighted_ram_bytes",
+            },
         )
+
+    def compute_hash(self) -> str:
+        from vllm.config.utils import hash_factors
+
+        return hash_factors(self.compile_factors())
