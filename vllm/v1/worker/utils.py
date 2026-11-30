@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -102,6 +103,55 @@ def _zero_kv_blocks_kernel(
     )
 
 
+KV_POISON_WORD = -1
+
+
+def declare_zero_kv_blocks_kernel() -> None:
+    import sys
+
+    tilelang_inputs = sys.modules.get("spark_ds41.sampling.tilelang_inputs")
+    if tilelang_inputs is None:
+        import spark_ds41.sampling.tilelang_inputs as tilelang_inputs
+
+    if envs.VLLM_KV_CACHE_POISON:
+        tilelang_inputs.declare(tilelang_inputs.fill_kv_blocks_calls)
+    else:
+        tilelang_inputs.declare(tilelang_inputs.zero_kv_blocks_calls)
+
+
+def _zero_kv_blocks(
+    seg_addrs: torch.Tensor,
+    seg_block_strides: torch.Tensor,
+    seg_page_sizes: torch.Tensor,
+    block_ids: torch.Tensor,
+    max_page_size_el: int,
+) -> None:
+    import sys
+
+    tilelang_inputs = sys.modules.get("spark_ds41.sampling.tilelang_inputs")
+    if tilelang_inputs is None:
+        import spark_ds41.sampling.tilelang_inputs as tilelang_inputs
+
+    tilelang_inputs.zero_kv_blocks(
+        seg_addrs, seg_block_strides, seg_page_sizes, block_ids, max_page_size_el
+    )
+
+
+def _fill_kv_blocks(
+    seg_addrs: torch.Tensor,
+    seg_block_strides: torch.Tensor,
+    seg_page_sizes: torch.Tensor,
+    block_ids: torch.Tensor,
+    max_page_size_el: int,
+    word: int,
+) -> None:
+    import spark_ds41.sampling.tilelang_inputs as tilelang_inputs
+
+    tilelang_inputs.fill_kv_blocks(
+        seg_addrs, seg_block_strides, seg_page_sizes, block_ids, max_page_size_el, word
+    )
+
+
 class KVBlockZeroer:
     """Manages efficient zeroing of KV cache blocks via a Triton kernel.
 
@@ -138,6 +188,7 @@ class KVBlockZeroer:
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
         self.device = device
+        self._fill_word = KV_POISON_WORD if envs.VLLM_KV_CACHE_POISON else None
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None
@@ -229,10 +280,33 @@ class KVBlockZeroer:
             len(seg_addrs),
         )
 
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        """Zero the KV cache memory for the given block IDs."""
+    _fill_word: int | None = None
+
+    def _fill_block_ids(self, block_ids: list[int], word: int) -> None:
         if not block_ids or self._meta is None:
             return
+        seg_addrs, seg_block_strides, seg_page_sizes, max_chunks, blk_size, _ = (
+            self._meta
+        )
+        idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+        _fill_kv_blocks(
+            seg_addrs.view(torch.int64),
+            seg_block_strides,
+            seg_page_sizes,
+            idx,
+            int(max_chunks * blk_size),
+            int(word),
+        )
+
+    def zero_block_ids(self, block_ids: list[int]) -> None:
+        """Zero (or poison under VLLM_KV_CACHE_POISON) KV cache blocks."""
+        if self._fill_word is not None:
+            self._fill_block_ids(block_ids, self._fill_word)
+            return
+        if not block_ids or self._meta is None:
+            return
+        from spark_ds41 import use_tilelang_runner_kernels
+
         (
             seg_addrs,
             seg_block_strides,
@@ -241,8 +315,17 @@ class KVBlockZeroer:
             blk_size,
             n_segs,
         ) = self._meta
-        n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+        if use_tilelang_runner_kernels():
+            _zero_kv_blocks(
+                seg_addrs.view(torch.int64),
+                seg_block_strides,
+                seg_page_sizes,
+                idx,
+                int(max_chunks * blk_size),
+            )
+            return
+        n_blocks = len(block_ids)
         grid = (n_blocks, n_segs, max_chunks)
         _zero_kv_blocks_kernel[grid](
             seg_addrs,
@@ -254,7 +337,11 @@ class KVBlockZeroer:
 
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
-        if num_kv_blocks > 0:
+        if num_kv_blocks <= 0:
+            return
+        if self._fill_word is not None:
+            self._fill_block_ids([0], 0)
+        else:
             self.zero_block_ids([0])
 
 
@@ -967,10 +1054,14 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
     alone does not release the KV cache memory on teardown paths.
     """
     for layer in layers:
-        if not hasattr(layer, "kv_cache"):
-            continue
-        kv_cache = layer.kv_cache
-        layer.kv_cache = torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
+        unbind = getattr(layer, "unbind_kv_cache", None)
+        if callable(unbind):
+            unbind()
+        elif hasattr(layer, "kv_cache"):
+            kv_cache = layer.kv_cache
+            layer.kv_cache = (
+                torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
+            )
         # Clean up quantized KV cache scale views
         # (int8_per_token_head, fp8_per_token_head)
         if hasattr(layer, "impl"):

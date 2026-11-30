@@ -261,6 +261,23 @@ class KVCacheManager:
         """Whether a local prefix cache lookup may be run for this request."""
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
+    def _max_prefix_hit_length(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> int:
+        replay_tokens = self.coordinator.prefix_replay_tokens
+        if replay_tokens > 0:
+            fixed_prompt = getattr(request, "streaming_queue", None) is None
+            replay_end = (
+                request.num_prompt_tokens if fixed_prompt else request.num_tokens
+            )
+            replay_cap = max(0, replay_end - replay_tokens)
+            max_cache_hit_length = (
+                replay_cap
+                if max_cache_hit_length is None
+                else min(max_cache_hit_length, replay_cap)
+            )
+        return request.get_max_cache_hit_length(max_cache_hit_length)
+
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
 
@@ -279,7 +296,9 @@ class KVCacheManager:
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes,
+            self._max_prefix_hit_length(request),
+            request.num_tokens,
         )
         return num_computed_tokens
 
@@ -348,7 +367,9 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        max_cache_hit_length = self._max_prefix_hit_length(
+            request, max_cache_hit_length
+        )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens

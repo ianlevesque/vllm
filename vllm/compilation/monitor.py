@@ -93,3 +93,16 @@ def monitor_profiling_run(tag: str = "") -> Generator[None, None, None]:
         log_prefix,
         elapsed,
     )
+
+
+cudagraph_capturing_enabled: bool = False
+
+
+def set_cudagraph_capturing_enabled(enabled: bool) -> None:
+    global cudagraph_capturing_enabled
+    cudagraph_capturing_enabled = enabled
+
+
+def is_cudagraph_capturing_enabled() -> bool:
+    """Return whether the model runner is preparing or capturing CUDA graphs."""
+    return cudagraph_capturing_enabled

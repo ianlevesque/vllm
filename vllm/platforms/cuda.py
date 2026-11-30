@@ -416,6 +416,12 @@ class CudaPlatformBase(Platform):
         return torch.cuda.max_memory_allocated(device)
 
     @classmethod
+    def free_device_memory(cls, device: torch.device | None = None) -> int:
+        from vllm.utils.mem_utils import device_memory_info
+
+        return device_memory_info(device)[0]
+
+    @classmethod
     def get_valid_backends(
         cls,
         device_capability: DeviceCapability,

@@ -229,7 +229,14 @@ def run_headless(args: argparse.Namespace):
             head_node_address,
         )
 
+        from spark_ds41.worker.cpu_affinity import (
+            apply_role_cpu_affinity,
+            get_container_cpuset,
+        )
+
+        get_container_cpuset(record_env=True)
         executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+        apply_role_cpu_affinity("supervisor")
         executor.start_worker_monitor(inline=True)
         return
 
@@ -355,6 +362,12 @@ def run_multi_api_server(args: argparse.Namespace):
     zmq_listeners = bind_engine_zmq_listeners(vllm_config, num_api_servers)
     addresses = zmq_listeners.addresses
 
+    from spark_ds41.worker.cpu_affinity import (
+        apply_role_cpu_affinity,
+        get_container_cpuset,
+    )
+
+    get_container_cpuset(record_env=True)
     with launch_core_engines(
         vllm_config, executor_class, collect_stats, addresses
     ) as engine_launch:
@@ -405,6 +418,7 @@ def run_multi_api_server(args: argparse.Namespace):
         # will be aborted with an error.
         engine_launch.watched_frontend_processes = api_server_manager.processes
 
+    apply_role_cpu_affinity("supervisor")
     # Wait for API servers.
     try:
         wait_for_completion_or_failure(
