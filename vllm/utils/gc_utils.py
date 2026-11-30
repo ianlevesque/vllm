@@ -99,8 +99,17 @@ def freeze_gc_for_cudagraph_capture():
     a finalized Triton kernel unloads its module. Opt out with
     VLLM_ENABLE_CUDAGRAPH_GC=1.
     """
+    from spark_ds41.worker.mem_utils import trim_host_heap
+    from vllm.compilation.monitor import (
+        is_cudagraph_capturing_enabled,
+        set_cudagraph_capturing_enabled,
+    )
+
+    was_capturing_enabled = is_cudagraph_capturing_enabled()
+    set_cudagraph_capturing_enabled(True)
     gc_was_enabled = gc.isenabled()
     gc.collect()
+    trim_host_heap()
     should_freeze = not envs.VLLM_ENABLE_CUDAGRAPH_GC
     if should_freeze:
         gc.freeze()
@@ -108,10 +117,12 @@ def freeze_gc_for_cudagraph_capture():
     try:
         yield
     finally:
+        set_cudagraph_capturing_enabled(was_capturing_enabled)
         if should_freeze:
             try:
                 gc.unfreeze()
                 gc.collect()
+                trim_host_heap()
             finally:
                 if gc_was_enabled:
                     gc.enable()
@@ -127,8 +138,11 @@ def freeze_gc_heap() -> None:
     """
     # Garbage collect all generations, then run a fast collection on gen 0
     # only in case the initial collection created more cyclic garbage.
+    from spark_ds41.worker.mem_utils import trim_host_heap
+
     gc.collect()
     gc.collect(0)
+    trim_host_heap()
     # Freeze all GC tracked objects
     gc.freeze()
 

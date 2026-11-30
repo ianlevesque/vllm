@@ -475,6 +475,7 @@ class AttentionSpec(KVCacheSpec):
     """Whether `num_head_slots` slots are grouped by KV head (`H2ND`: head
     `h`'s K and V slots are adjacent), so every KV head is one contiguous run
     of the page and the page re-shards across TP by byte offset."""
+    uses_only_written_slots: bool = False
     tokens_per_state: int | Fraction = 1
     """Tokens covered by one stored state. Ints > 1 compress multiple tokens
     into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
@@ -712,15 +713,17 @@ class KVCacheGroup:
     ) -> KVCacheGroup:
         """A group of layers sharing a manager policy and block size."""
         first = next(iter(layer_configs.values()))
-        assert all(
-            lc.manager_config == first.manager_config
-            and lc.spec.block_size == first.spec.block_size
+        merged_config = first.manager_cls.merge_manager_configs(
+            [lc.manager_config for lc in layer_configs.values()]
+        )
+        assert merged_config is not None and all(
+            lc.spec.block_size == first.spec.block_size
             and lc.spec.dcp_sharded == first.spec.dcp_sharded
             for lc in layer_configs.values()
         ), "Layers in a KV cache group must share a manager policy and block size."
         return cls(
             {name: lc.spec for name, lc in layer_configs.items()},
-            first.manager_config,
+            merged_config,
             first.spec.block_size,
             first.spec.dcp_sharded,
             **kwargs,
@@ -769,6 +772,12 @@ class KVCacheGroup:
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
         """Blocks one request at `max_model_len` holds in this group."""
         return self.manager_cls.max_allocated_blocks_per_request(
+            self.manager_config, self.block_size, self.dcp_sharded, vllm_config
+        )
+
+    def max_capacity_blocks(self, vllm_config: VllmConfig) -> tuple[float, float]:
+        """(per-request blocks, shared unsettled-batch blocks) for concurrency."""
+        return self.manager_cls.max_capacity_blocks(
             self.manager_config, self.block_size, self.dcp_sharded, vllm_config
         )
 
@@ -872,15 +881,35 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 
-    needs_kv_cache_zeroing: bool = field(init=False)
-    """Whether newly allocated attention blocks must be zeroed before use.
+    _needs_kv_cache_zeroing: bool = field(default=False, init=False, repr=False)
 
-    Resolved across workers before scheduler projection and worker initialization.
-    """
+    @property
+    def attention_uses_only_written_slots(self) -> bool:
+        attn_specs = [
+            spec
+            for group in self.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+            if isinstance(spec, AttentionSpec)
+        ]
+        return bool(attn_specs) and all(
+            spec.uses_only_written_slots for spec in attn_specs
+        )
+
+    @property
+    def needs_kv_cache_zeroing(self) -> bool:
+        """Whether newly allocated attention blocks must be zeroed before use."""
+        import vllm.envs as envs
+
+        return bool(self._needs_kv_cache_zeroing or envs.VLLM_KV_CACHE_POISON)
+
+    @needs_kv_cache_zeroing.setter
+    def needs_kv_cache_zeroing(self, value: bool) -> None:
+        self._needs_kv_cache_zeroing = bool(value)
 
     def __post_init__(self) -> None:
-        self.needs_kv_cache_zeroing = (
-            self.has_mamba_layers or self.has_mixed_precision_kv_cache
+        self._needs_kv_cache_zeroing = self.has_mamba_layers or (
+            self.has_mixed_precision_kv_cache
+            and not self.attention_uses_only_written_slots
         )
 
     @cached_property

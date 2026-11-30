@@ -20,6 +20,7 @@ from typing import (
     overload,
 )
 
+from spark_ds41.direct_io import weightless
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -705,8 +706,17 @@ def generate_block_hash_extra_keys(
         request, start_token_idx, end_token_idx
     )
 
+    steering_keys: list[Any] = (
+        [weightless.BLOCK_HASH_KEY]
+        if start_token_idx == 0 and weightless.is_marked(request.sampling_params)
+        else []
+    )
     extra_keys: list[Any] = (
-        lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
+        lora_extra_keys
+        + mm_extra_keys
+        + cache_salt_keys
+        + prompt_embeds_keys
+        + steering_keys
     )
 
     if not extra_keys:
@@ -1143,6 +1153,18 @@ def generate_lookahead_block_hash_extra_keys(
     return extra_keys, mm_idx
 
 
+def check_enough_kv_cache_memory(
+    vllm_config: VllmConfig,
+    layer_configs: Any,
+    available_memory: int,
+) -> None:
+    from vllm.v1.core.kv_cache_planning import (
+        check_enough_kv_cache_memory as _check_enough_kv_cache_memory,
+    )
+
+    _check_enough_kv_cache_memory(vllm_config, layer_configs, available_memory)
+
+
 def get_max_concurrency_for_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> float:
@@ -1152,17 +1174,33 @@ def get_max_concurrency_for_kv_cache_config(
     table, and all device groups draw those block ids from one shared pool, so
     the per-request total is the sum over groups.
 
+    For sliding-window groups under overlapping batches, unsettled tokens fill
+    at most `max_in_flight_tokens` across all requests per step, so the window
+    can be charged per request and unsettled blocks once (`max_capacity_blocks`).
+    Both accountings bound the pool's use, so the larger concurrency stands.
+
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
-    num_blocks_per_request = 0
+    peak_blocks_per_request = 0
+    num_blocks_per_request = 0.0
+    shared_blocks = 0.0
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:
         required = group.max_allocated_blocks_per_request(vllm_config)
         if group.host_resident:
             host_blocks_per_request += required
-        else:
-            num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+            continue
+        per_request, shared = group.max_capacity_blocks(vllm_config)
+        peak_blocks_per_request += required
+        num_blocks_per_request += per_request
+        shared_blocks += shared
+    num_blocks = kv_cache_config.num_blocks
+    limits = [
+        max(
+            num_blocks / peak_blocks_per_request,
+            (num_blocks - shared_blocks) / num_blocks_per_request,
+        )
+    ]
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(
@@ -1261,7 +1299,7 @@ class BlockHashListWithBlockSize:
 
     def __init__(
         self,
-        block_hashes: list[BlockHash],
+        block_hashes: Sequence[BlockHash],
         hash_block_size: int,
         target_block_size: int,
     ):

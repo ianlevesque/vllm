@@ -4,7 +4,7 @@ import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -102,6 +102,33 @@ class SingleTypeKVCacheManager(ABC):
         return True
 
     @classmethod
+    def merge_manager_configs(
+        cls, configs: Sequence[ManagerConfig]
+    ) -> ManagerConfig | None:
+        """Group-level manager policy when `configs` can share a block table,
+        or None when their policies are incompatible."""
+        first = configs[0]
+        return first if all(c == first for c in configs) else None
+
+    @classmethod
+    def max_capacity_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> tuple[float, float]:
+        """(per-request blocks, shared unsettled-batch blocks) for concurrency."""
+        return (
+            float(
+                cls.max_allocated_blocks_per_request(
+                    config, block_size, dcp_sharded, vllm_config
+                )
+            ),
+            0.0,
+        )
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -136,7 +163,8 @@ class SingleTypeKVCacheManager(ABC):
         )
         if max_blocks is not None:
             return max_blocks
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        dcp_world_size = getattr(parallel_config, "decode_context_parallel_size", 1)
         if dcp_sharded and dcp_world_size > 1:
             max_model_len = cdiv(max_model_len, dcp_world_size)
         return cdiv(max_model_len, block_size)
@@ -162,7 +190,8 @@ class SingleTypeKVCacheManager(ABC):
                 encoder length for encoder-decoder models.
 
         """
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        dcp_world_size = getattr(parallel_config, "decode_context_parallel_size", 1)
         kv_shard_count = dcp_world_size if dcp_sharded else 1
         return cdiv(max_len, block_size * kv_shard_count)
 
@@ -226,7 +255,10 @@ class SingleTypeKVCacheManager(ABC):
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager's blocks get zeroed.
-        self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
+        import vllm.envs as _envs
+        self._record_new_block_ids = needs_kv_cache_zeroing and (
+            self.zeroes_new_blocks or _envs.VLLM_KV_CACHE_POISON
+        )
         self.new_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
@@ -1105,6 +1137,53 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return params.sliding_window - 1 + params.extra_retained_tokens
 
     @classmethod
+    def merge_manager_configs(
+        cls, configs: Sequence[ManagerConfig]
+    ) -> ManagerConfig | None:
+        first = configs[0]
+        if any(
+            c.manager_cls is not cls or type(c.params) is not cls.Params
+            for c in configs
+        ):
+            return None
+        first_base = replace(first.params, extra_retained_tokens=0)
+        if any(
+            replace(c.params, extra_retained_tokens=0) != first_base
+            for c in configs
+        ):
+            return None
+        max_extra = max(c.params.extra_retained_tokens for c in configs)
+        return first.replace_params(extra_retained_tokens=max_extra)
+
+    @classmethod
+    def max_capacity_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> tuple[float, float]:
+        assert (
+            not dcp_sharded
+            or vllm_config.parallel_config.decode_context_parallel_size == 1
+        ), "DCP not support sliding window."
+        if getattr(vllm_config, "max_concurrent_batches", 1) <= 1:
+            return (
+                float(
+                    cls.max_allocated_blocks_per_request(
+                        config, block_size, dcp_sharded, vllm_config
+                    )
+                ),
+                0.0,
+            )
+        whole = cdiv(vllm_config.model_config.max_model_len, block_size)
+        kept = cls.sliding_window_reach(config)
+        per_request = (kept + vllm_config.num_lookahead_tokens - 2) / block_size + 2
+        if per_request >= whole:
+            return float(whole), 0.0
+        return per_request, vllm_config.max_in_flight_tokens / block_size
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1154,6 +1233,178 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self._req_retained_blocks: dict[
+            str, dict[int, tuple[KVCacheBlock, Any]]
+        ] = {}
+        self._req_decode_frontier_blocks: dict[
+            str, dict[int, tuple[KVCacheBlock, Any]]
+        ] = {}
+        self._block_prefix_chain: dict[
+            int, tuple[int, KVCacheBlock, Any, Any]
+        ] = {}
+        self._req_last_chain_node: dict[
+            str, tuple[int, KVCacheBlock, Any, Any] | None
+        ] = {}
+
+    def reset_prefix_cache(self) -> None:
+        self._req_retained_blocks.clear()
+        self._req_decode_frontier_blocks.clear()
+        self._block_prefix_chain.clear()
+        self._req_last_chain_node.clear()
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._req_retained_blocks.pop(request_id, None)
+        self._req_decode_frontier_blocks.pop(request_id, None)
+        self._req_last_chain_node.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if not self.enable_caching or not self.prefix_cacheable(self.manager_config):
+            return
+        req_blocks = self.req_to_blocks[request_id]
+        retained = self._req_retained_blocks.setdefault(request_id, {})
+        tail_block: KVCacheBlock | None = None
+        for idx, blk in enumerate(req_blocks):
+            if not blk.is_null and blk.block_hash is not None:
+                retained[idx] = (blk, blk.block_hash)
+                tail_block = blk
+        if tail_block is not None and tail_block.block_hash is not None:
+            node = self._block_prefix_chain.get(tail_block.block_id)
+            if node is not None and node[2] == tail_block.block_hash:
+                self._req_last_chain_node[request_id] = node
+                curr = node[3]
+                while curr is not None:
+                    b_idx, b, expected_hash, curr = curr
+                    if not b.is_null and b.block_hash == expected_hash:
+                        retained.setdefault(b_idx, (b, expected_hash))
+
+    def _resolve_decode_frontier_boundaries(
+        self, num_tokens: int, alignment_tokens: int
+    ) -> tuple[int, ...]:
+        aligned_ext = num_tokens // alignment_tokens * alignment_tokens
+        replay_back = max(1, self.prefix_replay_tokens(self.manager_config))
+        resend_lo = max(aligned_ext - replay_back, 0)
+        resend_hi = max(aligned_ext + alignment_tokens - 1 - replay_back, 0)
+        return tuple(
+            dict.fromkeys(b for b in (resend_lo, resend_hi, aligned_ext) if b > 0)
+        )
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        if not self.enable_caching or not self.prefix_cacheable(self.manager_config):
+            return
+        num_cached_before = self.num_cached_block.get(request.request_id, 0)
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
+        mask_align = self.cache_hit_alignment_tokens
+        effective_replay_boundaries: Sequence[int] = replay_boundaries
+        permanent_mask: list[bool] | None = None
+        if (
+            num_full_blocks > num_cached_before
+            and retention_interval is not None
+            and num_tokens > request.num_prompt_tokens
+            and mask_align is not None
+        ):
+            prompt_reachable = list(replay_boundaries)
+            if request.shared_prefix_boundary:
+                prompt_reachable.append(request.shared_prefix_boundary)
+            permanent_mask = self.reachable_block_mask(
+                start_block=num_cached_before,
+                end_block=num_full_blocks,
+                alignment_tokens=mask_align,
+                block_size=self.group_block_size,
+                manager_config=self.manager_config,
+                retention_interval=retention_interval,
+                reachable_boundaries=prompt_reachable,
+                dcp_world_size=self.dcp_world_size,
+            )
+            decode_boundaries = self._resolve_decode_frontier_boundaries(
+                num_tokens, mask_align
+            )
+            effective_replay_boundaries = (*prompt_reachable, *decode_boundaries)
+            frontier = self._req_decode_frontier_blocks.get(request.request_id)
+            if frontier:
+                retained = self._req_retained_blocks.get(request.request_id)
+                recycled_free: list[KVCacheBlock] = []
+                for old_idx, (old_blk, old_hash) in list(frontier.items()):
+                    still_keep = self.reachable_block_mask(
+                        start_block=old_idx,
+                        end_block=old_idx + 1,
+                        alignment_tokens=mask_align,
+                        block_size=self.group_block_size,
+                        manager_config=self.manager_config,
+                        retention_interval=0,
+                        reachable_boundaries=decode_boundaries,
+                        dcp_world_size=self.dcp_world_size,
+                    )
+                    if still_keep is None or still_keep[0]:
+                        continue
+                    frontier.pop(old_idx, None)
+                    if retained is not None:
+                        retained.pop(old_idx, None)
+                    if not old_blk.is_null and old_blk.block_hash == old_hash:
+                        self.block_pool._maybe_evict_cached_block(old_blk)
+                        if (
+                            old_blk.ref_cnt == 0
+                            and old_blk.prev_free_block is not None
+                            and old_blk.next_free_block is not None
+                        ):
+                            recycled_free.append(old_blk)
+                if recycled_free:
+                    queue = self.block_pool.free_block_queue
+                    for blk in recycled_free:
+                        queue.remove(blk)
+                    queue.prepend_n(recycled_free)
+
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval=retention_interval,
+            replay_boundaries=effective_replay_boundaries,
+        )
+        num_cached_after = self.num_cached_block.get(request.request_id, 0)
+        if num_cached_after > num_cached_before:
+            blocks = self.req_to_blocks[request.request_id]
+            retained = self._req_retained_blocks.setdefault(request.request_id, {})
+            frontier = (
+                self._req_decode_frontier_blocks.setdefault(request.request_id, {})
+                if permanent_mask is not None
+                else None
+            )
+            last_node = self._req_last_chain_node.get(request.request_id)
+            for idx in range(num_cached_before, num_cached_after):
+                blk = blocks[idx]
+                if blk.is_null or blk.block_hash is None:
+                    continue
+                retained[idx] = (blk, blk.block_hash)
+                node = (idx, blk, blk.block_hash, last_node)
+                self._block_prefix_chain[blk.block_id] = node
+                last_node = node
+                if (
+                    frontier is not None
+                    and permanent_mask is not None
+                    and not permanent_mask[idx - num_cached_before]
+                ):
+                    frontier[idx] = (blk, blk.block_hash)
+            self._req_last_chain_node[request.request_id] = last_node
 
     @classmethod
     def find_longest_cache_hit(
@@ -1414,6 +1665,24 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             + 1
         )
         return min(window_blocks, (params.max_in_flight_steps + 1) * tail_blocks)
+
+    @classmethod
+    def merge_manager_configs(
+        cls, configs: Sequence[ManagerConfig]
+    ) -> ManagerConfig | None:
+        return SingleTypeKVCacheManager.merge_manager_configs(configs)
+
+    @classmethod
+    def max_capacity_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> tuple[float, float]:
+        return SingleTypeKVCacheManager.max_capacity_blocks(
+            config, block_size, dcp_sharded, vllm_config
+        )
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)

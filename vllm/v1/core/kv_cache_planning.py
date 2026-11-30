@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -138,13 +138,36 @@ def _check_enough_kv_cache_memory(
         )
 
 
+def check_enough_kv_cache_memory(
+    vllm_config: VllmConfig,
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+    available_memory: int,
+) -> None:
+    """Verify `available_memory` fits at least one `max_model_len` request
+    after reserving the null block."""
+    builder = get_kv_cache_config_builder(vllm_config)
+    kv_cache_groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, dict(layer_configs)
+    )
+    if kv_cache_groups:
+        available_memory -= _pool_bytes_per_block_from_builder(
+            builder, vllm_config, kv_cache_groups
+        )
+    _check_enough_kv_cache_memory(
+        builder, vllm_config, kv_cache_groups, available_memory
+    )
+
+
 def can_share_block_table(layer_configs: dict[str, KVCacheLayerConfig]) -> bool:
     """Whether the layers can form one KV cache group: one manager policy, block
     size and DCP sharding, with layouts the manager accepts side by side."""
     first = next(iter(layer_configs.values()))
     specs = [lc.spec for lc in layer_configs.values()]
+    merged = first.manager_cls.merge_manager_configs(
+        [lc.manager_config for lc in layer_configs.values()]
+    )
     return (
-        all(lc.manager_config == first.manager_config for lc in layer_configs.values())
+        merged is not None
         and len({(spec.block_size, spec.dcp_sharded) for spec in specs}) == 1
         and first.manager_cls.can_share_block_table(specs)
     )
@@ -975,6 +998,28 @@ def get_kv_cache_groups(
         ]
         return packed_groups
 
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if (
+        not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+    ):
+        replicated = {
+            k: v
+            for k, v in filtered_spec.items()
+            if not v.spec.dcp_sharded and isinstance(v.spec, AttentionSpec)
+        }
+        sharded = {k: v for k, v in filtered_spec.items() if k not in replicated}
+        if replicated and sharded and can_share_block_table(replicated):
+            groups = [
+                *get_kv_cache_groups(vllm_config, sharded),
+                KVCacheGroup.from_layers(replicated),
+            ]
+            groups += [
+                KVCacheGroup.from_layers({name: layer_configs[name]})
+                for name in hidden_specs
+            ]
+            return groups
+
     # Prefer preserving each layer's cache semantics. If physical pages cannot
     # be unified, try a supported allocation-only fallback before failing.
     try:
@@ -1541,7 +1586,10 @@ def get_global_kv_cache_groups(
             merged_layer_configs[layer_name] = replace(
                 layer_config,
                 manager_config=config.replace_params(
-                    extra_retained_tokens=extra_retained_tokens
+                    extra_retained_tokens=max(
+                        config.params.extra_retained_tokens,
+                        extra_retained_tokens,
+                    )
                 ),
             )
 

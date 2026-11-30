@@ -48,6 +48,29 @@ _UMA_PRESSURE_THRESHOLD = 0.8
 _UMA_MIN_RELEASE_BYTES = 512 * MiB_bytes
 
 
+def trim_host_heap() -> None:
+    try:
+        from spark_ds41.worker.mem_utils import trim_host_heap as _trim
+        _trim()
+    except ImportError:
+        pass
+
+
+def release_memory_to_os(
+    device: torch.device | None = None,
+    *,
+    synchronize: bool = True,
+    empty_cache: bool = True,
+) -> None:
+    try:
+        from spark_ds41.worker.mem_utils import release_memory_to_os as _release
+        _release(device=device, synchronize=synchronize, empty_cache=empty_cache)
+    except ImportError:
+        gc.collect()
+        if empty_cache:
+            torch.accelerator.empty_cache()
+
+
 def release_device_memory_under_pressure(device: torch.device) -> bool:
     """On integrated (UMA) GPUs, release caching-allocator memory back to the
     OS when system memory pressure is high. The OS may start thrashing before
@@ -71,8 +94,10 @@ def release_device_memory_under_pressure(device: torch.device) -> bool:
     if mem.available > (1 - _UMA_PRESSURE_THRESHOLD) * mem.total:
         return False
 
+    gc.collect()
     torch.accelerator.synchronize(device)
     torch.accelerator.empty_cache()
+    trim_host_heap()
     logger.debug(
         "Released %sGiB of cached device memory under memory pressure",
         format_gib(releasable),
@@ -87,6 +112,7 @@ class DeviceMemoryProfiler:
     def current_memory_usage(self) -> float:
         # Return the memory usage in bytes.
         gc.collect()
+        trim_host_heap()
         return current_platform.get_current_memory_usage(self.device)
 
     def __enter__(self):
@@ -98,8 +124,9 @@ class DeviceMemoryProfiler:
         self.final_memory = self.current_memory_usage()
         self.consumed_memory = self.final_memory - self.initial_memory
 
-        # Force garbage collection
+        # Force garbage collection and return host arena slack to the OS.
         gc.collect()
+        trim_host_heap()
 
 
 def device_memory_info(device: torch.types.Device = None) -> tuple[int, int]:
@@ -298,6 +325,7 @@ def memory_profiling(
     """
     gc.collect()
     torch.accelerator.empty_cache()
+    trim_host_heap()
     torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
 
     result = MemoryProfilingResult(
@@ -312,6 +340,7 @@ def memory_profiling(
 
     gc.collect()
     torch.accelerator.empty_cache()
+    trim_host_heap()
 
     result.after_profile.measure()
 

@@ -595,7 +595,11 @@ def max_decode_query_len(vllm_config: "VllmConfig") -> int:
     # query.
     return (
         1
-        + speculative_config.num_speculative_tokens
+        + getattr(
+            vllm_config,
+            "num_verification_tokens",
+            speculative_config.num_speculative_tokens,
+        )
         + speculative_config.max_num_new_slots_for_drafting
     )
 

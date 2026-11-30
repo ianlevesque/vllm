@@ -3,7 +3,8 @@
 
 import inspect
 import os
-from collections.abc import Callable, Generator, Hashable
+from typing import Any
+from collections.abc import Iterator, Callable, Generator, Hashable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import accumulate
@@ -50,6 +51,56 @@ def use_workspace_lane(lane: int) -> Generator[None]:
         _workspace_lane.reset(token)
 
 
+
+_preallocated_workspace: ContextVar[torch.Tensor | None] = ContextVar(
+    "_preallocated_workspace", default=None
+)
+_cuda_graph_capture_resources: ContextVar[list[Any] | None] = ContextVar(
+    "_cuda_graph_capture_resources", default=None
+)
+
+
+@contextmanager
+def use_preallocated_workspace(workspace: torch.Tensor | None) -> Iterator[None]:
+    token = _preallocated_workspace.set(workspace)
+    try:
+        yield
+    finally:
+        _preallocated_workspace.reset(token)
+
+
+def current_preallocated_workspace() -> torch.Tensor | None:
+    return _preallocated_workspace.get()
+
+
+@contextmanager
+def collect_cuda_graph_capture_resources() -> Iterator[list[Any]]:
+    resources: list[Any] = []
+    token = _cuda_graph_capture_resources.set(resources)
+    try:
+        yield resources
+    finally:
+        _cuda_graph_capture_resources.reset(token)
+
+
+@contextmanager
+def suspend_cuda_graph_capture_resources() -> Iterator[None]:
+    """Do not retain temporary owners from an uncaptured, in-place operation."""
+    token = _cuda_graph_capture_resources.set(None)
+    try:
+        yield
+    finally:
+        _cuda_graph_capture_resources.reset(token)
+
+
+def retain_cuda_graph_capture_resource(resource: Any) -> bool:
+    resources = _cuda_graph_capture_resources.get()
+    if resources is None:
+        return False
+    resources.append(resource)
+    return True
+
+
 class WorkspaceManager:
     """Manager for workspace allocation.
 
@@ -82,6 +133,9 @@ class WorkspaceManager:
         self._retained: list[tuple[Hashable, int] | None] = [
             None for _ in self._current_workspaces
         ]
+        self._moe_output_buffers: list[torch.Tensor | None] = [None] * (
+            self._num_ubatches * self._num_lanes
+        )
         self._locked: bool = False
 
     @staticmethod
@@ -90,6 +144,10 @@ class WorkspaceManager:
         if workspace is None:
             return 0
         return workspace.numel() * workspace.element_size()
+
+    @property
+    def _moe_output_bytes(self) -> int:
+        return sum(map(self._workspace_size_bytes, self._moe_output_buffers))
 
     def lock(self) -> None:
         """Lock the workspace to prevent growth or new persistent resources.
@@ -128,6 +186,12 @@ class WorkspaceManager:
     def is_locked(self) -> bool:
         """Check if workspace is locked."""
         return self._locked
+
+    def available_bytes(self) -> int:
+        """Capacity of the active execution slot, without allocating storage."""
+        return self._workspace_size_bytes(
+            self._current_workspaces[self._get_workspace_id()]
+        )
 
     def _get_workspace_id(self) -> int:
         lane = _workspace_lane.get()
@@ -252,6 +316,154 @@ class WorkspaceManager:
         self._retained[workspace_id] = (key, start)
         view = current_workspace[start : start + num_bytes].view(dtype).reshape(shape)
         return view, intact
+
+    def get_moe_output_buffer(
+        self, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Return a reusable MoE output tensor view for the active ``(ubatch, lane)``.
+
+        Unlike :meth:`get_simultaneous`, this buffer is separate from the scratch
+        workspace arena so consumers that run between two MoE layers (such as
+        ``mHC`` and attention) never overwrite the previous MoE layer's output.
+        """
+        workspace_id = self._get_workspace_id()
+        actual_bytes = _compute_bytes(shape, dtype)
+        buf = self._moe_output_buffers[workspace_id]
+        current_size = self._workspace_size_bytes(buf)
+        if current_size < actual_bytes:
+            if self._locked or (
+                self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+            ):
+                return torch.empty(shape, dtype=dtype, device=self._device)
+            alloc_bytes = actual_bytes
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+            sched_cfg = getattr(vllm_config, "scheduler_config", None)
+            max_tokens = getattr(sched_cfg, "max_num_batched_tokens", None)
+            if isinstance(max_tokens, int) and max_tokens > 0 and len(shape) >= 1:
+                alloc_rows = max(shape[0], max_tokens)
+                alloc_bytes = max(
+                    alloc_bytes,
+                    alloc_rows * prod(shape[1:]) * dtype.itemsize,
+                )
+            if self._device.type == "cuda" and buf is not None:
+                torch.accelerator.synchronize(self._device)
+            self._moe_output_buffers[workspace_id] = None
+            del buf
+            torch.accelerator.empty_cache()
+            with self._alloc_context():
+                buf = torch.empty(
+                    (alloc_bytes,), dtype=torch.uint8, device=self._device
+                )
+            self._moe_output_buffers[workspace_id] = buf
+        assert buf is not None
+        return buf[:actual_bytes].view(dtype).reshape(shape)
+
+    def reserve_all(
+        self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]
+    ) -> None:
+        """Reserve one equal-size workspace for every execution slot.
+
+        Startup code uses this method when a runtime path can execute in any
+        microbatch or model lane. Reserving every slot before memory profiling
+        prevents the first request on an otherwise unused slot from growing
+        device memory after the KV-cache budget has been assigned.
+
+        Args:
+            *shapes_and_dtypes: Simultaneously live tensor shapes and dtypes.
+
+        Raises:
+            AssertionError: If the manager is locked and any slot is too small.
+        """
+        required_bytes = sum(
+            round_up(_compute_bytes(shape, dtype), _VIEW_ALIGNMENT)
+            for shape, dtype in shapes_and_dtypes
+        )
+        required_bytes = max(
+            required_bytes,
+            max(map(self._workspace_size_bytes, self._current_workspaces), default=0),
+        )
+        self._reserve_slots(
+            [required_bytes] * len(self._current_workspaces), operation="reserve_all"
+        )
+
+    def reserve_by_lane(self) -> None:
+        """Cover every microbatch without copying capacity between model lanes.
+
+        A target and its drafter have separate scratch contracts. A microbatch
+        can execute either model, but each model always uses its assigned lane.
+        """
+        lane_bytes = [
+            max(
+                map(
+                    self._workspace_size_bytes,
+                    self._current_workspaces[lane :: self._num_lanes],
+                ),
+                default=0,
+            )
+            for lane in range(self._num_lanes)
+        ]
+        self._reserve_slots(
+            lane_bytes * self._num_ubatches, operation="reserve_by_lane"
+        )
+        moe_lane_bytes = [
+            max(
+                map(
+                    self._workspace_size_bytes,
+                    self._moe_output_buffers[lane :: self._num_lanes],
+                ),
+                default=0,
+            )
+            for lane in range(self._num_lanes)
+        ]
+        for workspace_id, required in enumerate(moe_lane_bytes * self._num_ubatches):
+            if (
+                not self._locked
+                and self._workspace_size_bytes(self._moe_output_buffers[workspace_id])
+                < required
+            ):
+                current_buf = self._moe_output_buffers[workspace_id]
+                if self._device.type == "cuda" and current_buf is not None:
+                    torch.accelerator.synchronize(self._device)
+                self._moe_output_buffers[workspace_id] = None
+                del current_buf
+                torch.accelerator.empty_cache()
+                with self._alloc_context():
+                    self._moe_output_buffers[workspace_id] = torch.empty(
+                        (required,), dtype=torch.uint8, device=self._device
+                    )
+
+    def _reserve_slots(self, sizes: list[int], *, operation: str) -> None:
+        undersized = [
+            workspace_id
+            for workspace_id, workspace in enumerate(self._current_workspaces)
+            if self._workspace_size_bytes(workspace) < sizes[workspace_id]
+        ]
+        if self._locked and undersized:
+            raise AssertionError(
+                f"Workspace is locked but {operation} requires "
+                f"larger capacity in slot(s) {undersized}."
+            )
+
+        for workspace_id in undersized:
+            current_workspace = self._current_workspaces[workspace_id]
+            if self._device.type == "cuda" and current_workspace is not None:
+                torch.accelerator.synchronize(self._device)
+            self._current_workspaces[workspace_id] = None
+            self._retained[workspace_id] = None
+            del current_workspace
+            torch.accelerator.empty_cache()
+            with self._alloc_context():
+                self._current_workspaces[workspace_id] = torch.empty(
+                    (sizes[workspace_id],), dtype=torch.uint8, device=self._device
+                )
+
+        if envs.VLLM_DEBUG_WORKSPACE and undersized:
+            logger.info(
+                "[WORKSPACE DEBUG] Reserved execution slots (slot, MB): %s",
+                [(slot, sizes[slot] / _MB) for slot in undersized],
+            )
 
     def _ensure_workspace_size(self, required_bytes: int) -> torch.Tensor:
         """Ensure workspace is allocated and large enough, return current workspace.

@@ -134,6 +134,10 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        self.prefix_replay_tokens = max(
+            (g.prefix_replay_tokens for g in kv_cache_config.kv_cache_groups),
+            default=0,
+        )
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
@@ -323,10 +327,23 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
-        boundaries = replay_boundaries(
-            request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+        max_replay = max(
+            (m.prefix_replay_tokens(m.manager_config) for m in self.single_type_managers),
+            default=0,
         )
+        if max_replay > 1:
+            resend_pos = max(request.num_prompt_tokens - max_replay, 0)
+            boundaries: tuple[int, ...] = (
+                (resend_pos, request.num_prompt_tokens)
+                if resend_pos // self.scheduler_block_size
+                != request.num_prompt_tokens // self.scheduler_block_size
+                else (resend_pos,)
+            )
+        else:
+            boundaries = replay_boundaries(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:
@@ -363,15 +380,196 @@ class KVCacheCoordinator(ABC):
         return True
 
     def free(self, request: Request) -> None:
-        """Free the blocks for the request.
+        """Free the blocks for the request."""
+        request_id = request.request_id
+        if len(self.single_type_managers) <= 1:
+            for manager in self.single_type_managers:
+                manager.cache_blocks_on_free(request)
+                manager.free(request_id)
+            return
 
-        Args:
-            request: The request.
-
-        """
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+
+        max_full_end = 0
+        full_items: list[tuple[int, int, int, int, KVCacheBlock, object]] = []
+        swa_retained_by_group: dict[
+            int, tuple[SlidingWindowManager, dict[int, tuple[KVCacheBlock, object]]]
+        ] = {}
+        for group_id, manager in enumerate(self.single_type_managers):
+            if not manager.enable_caching or not manager.prefix_cacheable(
+                manager.manager_config
+            ):
+                continue
+            is_sparse = (
+                1 if isinstance(manager, (SlidingWindowManager, MambaManager)) else 0
+            )
+            block_size = manager.block_size
+            if isinstance(manager, SlidingWindowManager):
+                retained = manager._req_retained_blocks.get(request_id)
+                if retained:
+                    swa_retained_by_group[group_id] = (manager, dict(retained))
+            else:
+                for blk_idx, blk in enumerate(
+                    manager.req_to_blocks.get(request_id, ())
+                ):
+                    if not blk.is_null and blk.block_hash is not None:
+                        end_token = (blk_idx + 1) * block_size
+                        if end_token > max_full_end:
+                            max_full_end = end_token
+                        full_items.append(
+                            (
+                                end_token,
+                                is_sparse,
+                                group_id,
+                                blk_idx,
+                                blk,
+                                blk.block_hash,
+                            )
+                        )
+
+        tagged_blocks: list[tuple[int, int, int, int, KVCacheBlock]] = []
+        for group_id, manager in enumerate(self.single_type_managers):
+            is_sparse = (
+                1 if isinstance(manager, (SlidingWindowManager, MambaManager)) else 0
+            )
+            block_size = manager.block_size
+            for blk_idx, blk in enumerate(manager.pop_blocks_for_free(request_id)):
+                end_token = (blk_idx + 1) * block_size
+                tagged_blocks.append((end_token, -is_sparse, -group_id, blk_idx, blk))
+        tagged_blocks.sort(key=lambda item: item[:4])
+        self.block_pool.free_blocks(reversed([item[4] for item in tagged_blocks]))
+
+        if not swa_retained_by_group or max_full_end <= 0:
+            return
+
+        anchored_items: list[tuple[int, int, int, int, KVCacheBlock, object]] = []
+        aged_items: list[tuple[int, int, int, int, KVCacheBlock, object]] = []
+        for group_id, (manager, retained) in swa_retained_by_group.items():
+            block_size = manager.block_size
+            align = manager.cache_hit_alignment_tokens or block_size
+            valid: list[tuple[int, int, KVCacheBlock, object]] = []
+            for blk_idx, (blk, expected_hash) in sorted(retained.items()):
+                end_token = (blk_idx + 1) * block_size
+                if (
+                    end_token <= max_full_end
+                    and not blk.is_null
+                    and blk.ref_cnt == 0
+                    and blk.block_hash == expected_hash
+                    and blk.prev_free_block is not None
+                    and blk.next_free_block is not None
+                ):
+                    valid.append((end_token, blk_idx, blk, expected_hash))
+            if not valid:
+                continue
+            anchored_ends: set[int] = {max_full_end}
+            below = [
+                item
+                for item in valid
+                if item[0] <= max_full_end - 1024 and item[0] % align == 0
+            ]
+            if not below:
+                below = [
+                    item
+                    for item in valid
+                    if item[0] < max_full_end and item[0] % align == 0
+                ]
+            if below:
+                anchored_ends.add(below[0][0])
+                anchored_ends.add(below[-1][0])
+                if len(below) > 32:
+                    for end_token, _, _, _ in below:
+                        if end_token % 4096 == 0:
+                            anchored_ends.add(end_token)
+            for end_token, blk_idx, blk, expected_hash in valid:
+                entry = (end_token, 1, group_id, blk_idx, blk, expected_hash)
+                if end_token in anchored_ends:
+                    anchored_items.append(entry)
+                else:
+                    aged_items.append(entry)
+
+        queue = self.block_pool.free_block_queue
+        if aged_items:
+            aged_items.sort(key=lambda item: (-item[0], item[1], item[2], -item[3]))
+            seen_aged: set[int] = set()
+            ordered_aged: list[KVCacheBlock] = []
+            for _, _, _, _, blk, _ in aged_items:
+                if blk.block_id not in seen_aged:
+                    seen_aged.add(blk.block_id)
+                    ordered_aged.append(blk)
+            curr = queue.fake_free_list_head.next_free_block
+            steps = 0
+            while (
+                curr is not None
+                and curr is not queue.fake_free_list_tail
+                and curr.block_hash is None
+                and steps < 8
+            ):
+                curr = curr.next_free_block
+                steps += 1
+            if (
+                curr is not None
+                and curr is not queue.fake_free_list_tail
+                and curr.block_hash is None
+            ):
+                scan = ordered_aged[-1]
+                while scan.prev_free_block is not None and (
+                    scan.prev_free_block is not queue.fake_free_list_head
+                ):
+                    prev = scan.prev_free_block
+                    if prev.block_hash is not None:
+                        scan = prev
+                    elif (
+                        prev.prev_free_block is not None
+                        and prev.prev_free_block is not queue.fake_free_list_head
+                        and prev.prev_free_block.block_hash is not None
+                    ):
+                        scan = prev.prev_free_block
+                    else:
+                        break
+                anchor_prev = (
+                    scan.prev_free_block
+                    if scan.prev_free_block is not None
+                    else queue.fake_free_list_head
+                )
+            else:
+                anchor_prev = (
+                    curr.prev_free_block
+                    if curr is not None and curr.prev_free_block is not None
+                    else queue.fake_free_list_head
+                )
+            for blk in ordered_aged:
+                queue.remove(blk)
+            next_node = anchor_prev.next_free_block
+            assert next_node is not None
+            prev_node = anchor_prev
+            for blk in ordered_aged:
+                blk.prev_free_block = prev_node
+                prev_node.next_free_block = blk
+                prev_node = blk
+            prev_node.next_free_block = next_node
+            next_node.prev_free_block = prev_node
+            queue.num_free_blocks += len(ordered_aged)
+
+        run_items = full_items + anchored_items
+        run_items.sort(key=lambda item: (-item[0], item[1], item[2], -item[3]))
+        seen_run: set[int] = set()
+        ordered_run: list[KVCacheBlock] = []
+        for _, _, _, _, blk, expected_hash in run_items:
+            if (
+                blk.block_id not in seen_run
+                and blk.ref_cnt == 0
+                and not blk.is_null
+                and blk.block_hash == expected_hash
+                and blk.prev_free_block is not None
+                and blk.next_free_block is not None
+            ):
+                seen_run.add(blk.block_id)
+                ordered_run.append(blk)
+        if ordered_run:
+            for blk in ordered_run:
+                queue.remove(blk)
+            queue.append_n(ordered_run)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
@@ -525,13 +723,16 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         )
         self.group_block_size = self.kv_cache_config.kv_cache_groups[0].block_size
         self.manager_config = self.kv_cache_config.kv_cache_groups[0].manager_config
+        self.prefix_cacheable = self.kv_cache_config.kv_cache_groups[0].prefix_cacheable
         self.dcp_world_size = self.single_type_managers[0].dcp_world_size
         self.block_size = self.single_type_managers[0].block_size
         # For models using only Mamba, block_size is set to max_model_len when
         # prefix caching is disabled, and hash_block_size validation is skipped.
-        assert not enable_caching or (hash_block_size == self.block_size), (
-            "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
-        )
+        assert (
+            not enable_caching
+            or not self.prefix_cacheable
+            or (hash_block_size == self.block_size)
+        ), "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
         assert len(self.kv_cache_config.kv_cache_groups) == 1, (
             "UnitaryKVCacheCoordinator assumes only one kv cache group"
         )
@@ -542,6 +743,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        if not self.prefix_cacheable:
+            return ([],), 0, 0
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
@@ -658,9 +861,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         groups = self.kv_cache_config.kv_cache_groups
         self.attention_groups = prefix_lookup_groups(groups)
 
-        assert self.attention_groups, (
-            "HybridKVCacheCoordinator requires at least one cacheable group."
-        )
+        assert self.attention_groups or not any(
+            g.prefix_cacheable for g in groups
+        ), "HybridKVCacheCoordinator requires at least one cacheable group."
+        if not self.attention_groups:
+            self.full_attention_group_id = None
+            return
 
         # Put full attention first: its efficient left-to-right scan provides
         # a tighter initial bound, reducing work for subsequent groups.
@@ -714,6 +920,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         """
         num_groups = len(self.kv_cache_config.kv_cache_groups)
+        if not self.attention_groups:
+            return tuple([] for _ in range(num_groups)), 0, 0
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         hit_length = max_cache_hit_length

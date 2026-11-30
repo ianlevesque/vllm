@@ -240,7 +240,14 @@ class AsyncIntermediateTensors(IntermediateTensors):
 _MAX_SPLIT_SIZE_MB = 21
 
 
-class Worker(WorkerBase):
+from spark_ds41.worker.mixin import (
+    SparkWorkerMixin,
+    _collective_cause,
+    log_startup_memory_breakdown,
+)
+
+
+class Worker(SparkWorkerMixin, WorkerBase):
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -260,6 +267,11 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        self._startup_heartbeat = None
+        self._contiguous_cuda_pool: torch.Tensor | None = None
+        self._contiguous_cuda_pool_bytes: int = 0
+        self._pp_p2p = None
+        self._lazy_dev_profiler: bool = False
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -550,6 +562,8 @@ class Worker(WorkerBase):
             # memory snapshot
             # This ensures NCCL buffers are allocated before we measure
             # available memory
+            from spark_ds41.worker.cpu_affinity import configure_worker_cpu_affinity
+            self._cpu_affinity_plan = configure_worker_cpu_affinity(self.local_rank)
             init_worker_distributed_environment(
                 self.vllm_config,
                 self.rank,
@@ -557,6 +571,8 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            self._start_startup_heartbeat()
+            self._startup_rendezvous("distributed_init")
 
             warn_if_flashinfer_kernels_missing()
 
@@ -630,6 +646,19 @@ class Worker(WorkerBase):
         )
         with self._maybe_get_memory_pool_context(tag="runtime"):
             self.model_runner: GPUModelRunner = self._make_model_runner()
+        if (
+            self.parallel_config.pipeline_parallel_size > 1
+            and os.environ.get("VLLM_PP_SPARKNET_P2P", "0") == "1"
+        ):
+            from sparknet.integration.vllm import SparknetOneShotP2P
+
+            pp_p2p = SparknetOneShotP2P(
+                group=get_pp_group().cpu_group,
+                device=self.device,
+            )
+            if not pp_p2p.disabled:
+                self._pp_p2p = pp_p2p
+                self.model_runner._pp_p2p = pp_p2p
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)
@@ -651,13 +680,35 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if preallocate := getattr(self, "_preallocate_contiguous_cuda_pool", None):
+            preallocate()
         with (
+            _collective_cause(getattr(self, "_roce_failure", lambda: None)),
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+            (
+                nullcontext()
+                if getattr(self, "_contiguous_pool_anchor", None) is not None
+                else self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB)
+            ),
             self._external_weight_charges.track(),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+        if (
+            getattr(self, "_contiguous_pool_bytes", 0) > 0
+            and not getattr(self, "_contiguous_pool_finalized", True)
+        ):
+            self._contiguous_pool_finalized = True
+            from spark_ds41.direct_io.direct_loader import (
+                set_preallocated_cuda_pool_bytes,
+            )
+            set_preallocated_cuda_pool_bytes(
+                self._contiguous_pool_bytes,
+                front_clean=getattr(self, "_contiguous_pool_front_clean", True),
+                resize_cb=None,
+            )
+        from spark_ds41.worker.cpu_affinity import apply_worker_thread_affinity
+        apply_worker_thread_affinity(getattr(self, "_cpu_affinity_plan", None))
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
@@ -738,6 +789,13 @@ class Worker(WorkerBase):
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
+        with _collective_cause(getattr(self, "_roce_failure", lambda: None)):
+            determine = getattr(self, "_determine_available_memory", None)
+            if determine is not None:
+                return determine()
+            return Worker._determine_available_memory(self)
+
+    def _determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -752,13 +810,45 @@ class Worker(WorkerBase):
         """
         maybe_apply_startup_plan(self)
 
+        if prepare := getattr(self, "_prepare_kernels", None):
+            prepare()
+        if rendezvous := getattr(self, "_startup_rendezvous", None):
+            rendezvous("memory profiling")
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
-            # still need a profile run which compiles the model for
-            # max_num_batched_tokens
-            with set_current_vllm_config(self.vllm_config):
-                self.model_runner.profile_run(
-                    randomize_inputs=self.randomize_dummy_inputs
+            skip_profile = False
+            if hasattr(self.model_runner, "_reserve_profile_scratch"):
+                from vllm.config.compilation import CompilationMode
+
+                get_model = getattr(self.model_runner, "get_model", None)
+                has_compiled = any(
+                    hasattr(m, "do_not_compile") and not m.do_not_compile
+                    for model in (
+                        get_model() if get_model is not None else None,
+                        getattr(self.model_runner, "get_draft_model", lambda: None)(),
+                    )
+                    if model is not None
+                    for m in model.modules()
                 )
+                compilation_config = getattr(
+                    self.vllm_config, "compilation_config", None
+                )
+                skip_profile = (
+                    compilation_config is not None
+                    and compilation_config.mode == CompilationMode.NONE
+                ) or not has_compiled
+            if skip_profile:
+                self.model_runner._reserve_profile_scratch()
+                from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+                reclaim_uma_memory(synchronize=False)
+            else:
+                with set_current_vllm_config(self.vllm_config):
+                    self.model_runner.profile_run(
+                        randomize_inputs=self.randomize_dummy_inputs
+                    )
+                from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+                reclaim_uma_memory(synchronize=False)
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -953,6 +1043,15 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        # Reclaim temporary profiling/tuning allocations on every rank before
+        # allocating the serving pool, including when its size is explicit.
+        from spark_ds41.worker.mem_utils import trim_host_heap
+
+        gc.collect()
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+        trim_host_heap()
+
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
@@ -962,10 +1061,12 @@ class Worker(WorkerBase):
         # through the config.
         if kv_cache_config.kv_cache_layout is not None:
             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
-        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
-        self.cache_config.cache_hit_alignment_tokens = (
-            kv_cache_config.cache_hit_alignment_tokens
-        )
+        if hasattr(kv_cache_config, "hash_block_size"):
+            self.cache_config.hash_block_size = kv_cache_config.hash_block_size
+        if hasattr(kv_cache_config, "cache_hit_alignment_tokens"):
+            self.cache_config.cache_hit_alignment_tokens = (
+                kv_cache_config.cache_hit_alignment_tokens
+            )
 
         # Init kv cache connector here, because it requires
         # `kv_cache_config`.
@@ -973,7 +1074,10 @@ class Worker(WorkerBase):
         # because `initialize_kv_cache` will inject kv cache groups not
         # related to kv cache connector (e.g. kv cache sharing layers).
         allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
-        if self.cache_config.enable_extensible_kv_cache:
+        enable_extensible = getattr(
+            self.cache_config, "enable_extensible_kv_cache", False
+        )
+        if enable_extensible:
             kv_cache_config = pad_kv_cache_segments(
                 kv_cache_config,
                 self.cache_config.get_resolved_kv_cache_layout(),
@@ -1000,7 +1104,7 @@ class Worker(WorkerBase):
             else self._maybe_get_memory_pool_context(tag="runtime")
         )
         with runtime_pool:
-            if self.cache_config.enable_extensible_kv_cache:
+            if enable_extensible:
                 self.model_runner.initialize_kv_cache(
                     kv_cache_config,
                     kv_cache_allocation_context=allocation_context,
@@ -1072,7 +1176,29 @@ class Worker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            if rendezvous := getattr(self, "_startup_rendezvous", None):
+                rendezvous("warm-up")
+            with _collective_cause(getattr(self, "_roce_failure", lambda: None)):
+                compile_or_warm_up = getattr(self, "_compile_or_warm_up_model", None)
+                if compile_or_warm_up is not None:
+                    times = compile_or_warm_up()
+                else:
+                    times = Worker._compile_or_warm_up_model(self)
+            if (heartbeat := getattr(self, "_startup_heartbeat", None)) is not None:
+                heartbeat.stop()
+                self._startup_heartbeat = None
+            import sys as _sys
+            if "sparknet.oneshot" in _sys.modules:
+                _sys.modules["sparknet.oneshot"].freeze_kernel_resolution(
+                    "sparknet one-shot kernel resolution frozen after warm-up"
+                )
+            from spark_ds41.worker.cpu_affinity import apply_worker_thread_affinity
+
+            apply_worker_thread_affinity(getattr(self, "_cpu_affinity_plan", None))
+            log_startup_memory_breakdown(
+                self, getattr(self, "_last_cuda_graph_memory_bytes", 0)
+            )
+            return times
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1126,12 +1252,21 @@ class Worker(WorkerBase):
 
         # An extensible KV cache is sized from the peak of these full-batch
         # steps, so they also run when JIT warmup is off (enforce_eager).
-        if (
-            self.vllm_config.kernel_config.enable_jit_warmup
-            or self.cache_config.enable_extensible_kv_cache
-        ):
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        enable_jit_warmup = (
+            True
+            if kernel_config is None
+            else getattr(kernel_config, "enable_jit_warmup", True)
+        )
+        if enable_jit_warmup or self.cache_config.enable_extensible_kv_cache:
             # A workspace resize after capture frees what the graphs point at.
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            from spark_ds41.worker.mem_utils import trim_host_heap
+
+            gc.collect()
+            torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
+            trim_host_heap()
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
@@ -1159,6 +1294,23 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+        self._last_cuda_graph_memory_bytes = cuda_graph_memory_bytes
+        if (
+            not self.model_config.enforce_eager
+            and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            warmup_kernels(
+                self.model_runner,
+                self.execute_model,
+                self.sample_tokens,
+                post_capture=True,
+            )
+            from spark_ds41.worker.mem_utils import trim_host_heap
+
+            gc.collect()
+            torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
+            trim_host_heap()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1234,7 +1386,11 @@ class Worker(WorkerBase):
 
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
-        if not self.model_runner.is_pooling_model:
+        if (
+            not getattr(self.model_runner, "is_pooling_model", False)
+            and hasattr(self, "scheduler_config")
+            and hasattr(self.model_runner, "_dummy_run")
+        ):
             # Every PP rank runs an attention-bearing forward here, so lazily
             # built attention state is ready before the sync check below.
             max_num_reqs = min(
@@ -1257,14 +1413,19 @@ class Worker(WorkerBase):
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
+        parallel_config = getattr(self, "parallel_config", None)
         set_random_seed(
-            self.model_config.seed, self.parallel_config.data_parallel_index
+            self.model_config.seed,
+            getattr(parallel_config, "data_parallel_index", 0),
         )
 
         # Eagerly trigger inductor's once-per-process lazy inits during
         # warmup (rather than on a later compile cache-miss at runtime).
         c_config = self.compilation_config
-        if c_config.mode != CompilationMode.NONE and c_config.backend == "inductor":
+        if (
+            c_config.mode != CompilationMode.NONE
+            and getattr(c_config, "backend", None) == "inductor"
+        ):
             from vllm.compilation.compiler_interface import (
                 trigger_inductor_lazy_init,
             )
@@ -1273,7 +1434,11 @@ class Worker(WorkerBase):
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        self._maybe_activate_jit_monitor()
+        maybe_activate = getattr(self, "_maybe_activate_jit_monitor", None)
+        if maybe_activate is not None:
+            maybe_activate()
+        elif hasattr(self, "observability_config"):
+            Worker._maybe_activate_jit_monitor(self)
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
         # then refreeze so that GC won't scan static objects (model weights, KV caches,
@@ -1311,7 +1476,13 @@ class Worker(WorkerBase):
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT
         # compilation is expected, so monitoring would only produce noise
         # (or spurious errors in "error" mode).
-        if not self.vllm_config.kernel_config.enable_jit_warmup:
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        if kernel_config is not None and not getattr(
+            kernel_config, "enable_jit_warmup", True
+        ):
+            return
+
+        if self.observability_config.jit_monitor_mode == "off":
             return
 
         from vllm.utils.jit_monitor import activate as activate_jit_monitor
@@ -1509,7 +1680,10 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        with _collective_cause(getattr(self, "_roce_failure", lambda: None)):
+            output = self.model_runner.sample_tokens(grammar_output)
+        roce_guarded = getattr(self, "_roce_guarded", None)
+        return roce_guarded(output) if roce_guarded is not None else output
 
     @torch.inference_mode()
     @with_gpu_sync_check
@@ -1526,9 +1700,14 @@ class Worker(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        _sparknet_pp_p2p = getattr(self, "_pp_p2p", None)
         if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
-        elif forward_pass and not get_pp_group().is_first_rank:
+        elif (
+            forward_pass
+            and not get_pp_group().is_first_rank
+            and _sparknet_pp_p2p is None
+        ):
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
@@ -1545,7 +1724,10 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        with self.annotate_profile(scheduler_output):
+        with (
+            self.annotate_profile(scheduler_output),
+            _collective_cause(getattr(self, "_roce_failure", lambda: None)),
+        ):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
@@ -1554,7 +1736,8 @@ class Worker(WorkerBase):
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
-                return output
+                roce_guarded = getattr(self, "_roce_guarded", None)
+                return roce_guarded(output) if roce_guarded is not None else output
 
         assert isinstance(output, IntermediateTensors)
         parallel_config = self.vllm_config.parallel_config
@@ -1895,7 +2078,15 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        if pp_p2p := getattr(self, "_pp_p2p", None):
+            pp_p2p.close()
+            self._pp_p2p = None
+        if release_pool := getattr(self, "_release_contiguous_cuda_pool", None):
+            release_pool()
         model_runner = getattr(self, "model_runner", None)
+        pp_handler = getattr(model_runner, "pp_handler", None)
+        if pp_handler is not None and hasattr(pp_handler, "close"):
+            pp_handler.close()
         if model_runner is not None and model_runner.eplb_state is not None:
             model_runner.eplb_state.stop_async_loop()
 
