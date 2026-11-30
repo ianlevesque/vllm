@@ -183,11 +183,17 @@ class CacheConfig:
     """Configuration for the KV cache."""
 
     DEFAULT_BLOCK_SIZE: ClassVar[int] = 64
+    DEFAULT_DS41_BLOCK_SIZE: ClassVar[int] = 256
+    DEFAULT_DS41_SWA_BLOCK_SIZE: ClassVar[int] = 128
     DEFAULT_GPU_MEMORY_UTILIZATION: ClassVar[float] = 0.92
 
     block_size: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """Size of a contiguous cache block in number of tokens.
     Accepts None (meaning "use default"). After construction, always int."""
+    swa_block_size: Literal[32, 64, 128] | None = None
+    """Tokens per sliding-window cache page for native DeepSeek V4.1.
+    None uses 128 tokens, paired with the native 256-token main-page default.
+    Use --block-size 128 --swa-block-size 64 to retain 128/64 geometry."""
     user_specified_block_size: bool = field(default=False, init=False)
     """Whether block_size was explicitly provided. Derived automatically."""
     kv_cache_layout: str | None = field(default=None, init=False)

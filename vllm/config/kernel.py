@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
+import vllm.envs as envs
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 
@@ -138,6 +139,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_moe_ep_cutedsl",
     "flashinfer_b12x",
     "b12x",
+    "tilelang",
     "flashinfer_moe_ep_mega_deep_gemm",
     "marlin",
     "humming",
@@ -300,6 +302,7 @@ LinearBackend = Literal[
     "flashinfer_cudnn",
     "flashinfer_b12x",
     "b12x",
+    "tilelang",
     "marlin",
     "humming",
     "triton",
@@ -437,7 +440,10 @@ class KernelConfig:
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
     `AmdKernelsConfig`."""
 
-    moe_backend: MoEBackend = "auto"
+    moe_backend: MoEBackend = Field(
+        default_factory=lambda: envs.VLLM_DEFAULT_MOE_BACKEND,
+        validate_default=True,
+    )
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
 
