@@ -176,13 +176,29 @@ class BaseModelLoader(ABC):
                 if _has_online_quant(model):
                     finalize_layerwise_processing(model, model_config)
 
+                from spark_ds41.direct_io import weight_digest
+
+                if weight_digest.ENABLED:
+                    weight_digest.log_weight_digest(model)
                 process_weights_after_loading(model, model_config, target_device)
                 log_online_quantization_time(vllm_config)
             except Exception:
                 # The model runner logs the backends of a loaded model. A
                 # failed load never reaches it, but its selections were made.
                 log_layer_backends(model, model_config, load_failed=True)
+                if model is not None and hasattr(model, "_direct_buddy_sponge"):
+                    from spark_ds41.direct_io.direct_loader import (
+                        release_weight_arena_sponge,
+                    )
+                    release_weight_arena_sponge(model, target_device)
                 raise
+            if model is not None and hasattr(model, "_direct_buddy_sponge"):
+                from spark_ds41.direct_io.direct_loader import (
+                    defer_weight_arena_sponge_release,
+                    release_weight_arena_sponge,
+                )
+                if not defer_weight_arena_sponge_release(model):
+                    release_weight_arena_sponge(model, target_device)
 
             gc.collect()
             torch.accelerator.empty_cache()

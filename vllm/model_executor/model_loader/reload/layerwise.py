@@ -12,6 +12,17 @@ from vllm.config import ModelConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+try:
+    from spark_ds41.direct_io.weight_transfer import (
+        flush_weight_transfers,
+        is_weight_transfer_active,
+    )
+except ImportError:
+    def flush_weight_transfers() -> None:
+        return None
+    def is_weight_transfer_active() -> bool:
+        return False
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
@@ -200,9 +211,26 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
         bound_args = loader_signature.bind(*args, **kwargs)
         bound_args.apply_defaults()
 
-        # Buffer loaded weights, track loading progress
-        info.loaded_weights.append((param_name, bound_args))
-        num_loaded, ret = get_numel_loaded(original_loader, bound_args)
+        direct_load = (
+            info.kernel_tensors is None
+            and not info.defer_processing
+            and not is_deferred_attention_layer(layer)
+            and not is_weight_transfer_active()
+        )
+        if direct_load:
+            materialize_layer(layer, info)
+            bound_args.arguments["param"] = getattr(layer, param_name)
+            num_loaded, ret = get_numel_loaded(original_loader, bound_args)
+        else:
+            for _arg_name, _arg_val in tuple(bound_args.arguments.items()):
+                if (
+                    _arg_name != "param"
+                    and isinstance(_arg_val, torch.Tensor)
+                    and _arg_val.device.type not in ("meta", "cpu")
+                ):
+                    bound_args.arguments[_arg_name] = _arg_val.clone()
+            info.loaded_weights.append((param_name, bound_args))
+            num_loaded, ret = get_numel_loaded(original_loader, bound_args)
         info.load_numel += num_loaded
 
         logger.debug(
@@ -236,6 +264,7 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
 
         # Process and copy when all weights are loaded
         if info.load_numel >= info.load_numel_total:  # type: ignore[operator]
+            del bound_args
             _layerwise_process(layer, info)
             LOADING_LAYERS.discard(layer)
 
@@ -403,10 +432,16 @@ def _layerwise_process(layer: torch.nn.Module, info: LayerReloadingInfo):
         param.weight_loader = _get_original_loader(param)
 
     # Load all buffered weights into materialized layer (using original loaders)
+    args = None
     for name, args in info.loaded_weights:
         param = getattr(layer, name)
         args.arguments["param"] = param
         param.weight_loader(*args.args, **args.kwargs)
+    flush_weight_transfers()
+    if info.kernel_tensors is None:
+        info.loaded_weights.clear()
+        args = None
+    param = None
 
     _process_loaded_layer(layer, info)
     logger.debug("%s: Processed", layer.__class__.__name__)

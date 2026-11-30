@@ -32,6 +32,29 @@ class DummyModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         pass  # Nothing to download
 
+    def create_model(
+        self, vllm_config, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        import os
+        import torch
+
+        from vllm.model_executor.model_loader.base_loader import _has_online_quant
+
+        model = super().create_model(vllm_config, model_config, prefix)
+        if (
+            os.environ.get("VLLM_DUMMY_WEIGHT_ARENA", "1").strip()
+            not in ("0", "false", "none")
+            and not _has_online_quant(model)
+        ):
+            device = torch.device(
+                self.load_config.device or vllm_config.device_config.device
+            )
+            if device.type == "cuda":
+                from spark_ds41.direct_io.direct_loader import bind_weight_arena
+
+                bind_weight_arena(model, device, retain_sponge=True)
+        return model
+
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         for layer in model.modules():
             info = get_layerwise_info(layer)
