@@ -59,7 +59,7 @@ def _get_hasher_factory(
     if algorithm == "blake3":
         from blake3 import blake3
 
-        return blake3
+        return functools.partial(blake3, max_threads=blake3.AUTO)
     elif algorithm == "sha256":
         return hashlib.sha256
     elif algorithm == "sha512":

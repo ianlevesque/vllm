@@ -261,6 +261,27 @@ class ParserManager:
 
             return _MiniCPMVParser
 
+        active_tool_parser_name = tool_parser_name if enable_auto_tools else None
+        if (
+            reasoning_parser_name in (None, "deepseek_v41")
+            and active_tool_parser_name in (None, "deepseek_v41")
+            and (
+                reasoning_parser_name == "deepseek_v41"
+                or active_tool_parser_name == "deepseek_v41"
+            )
+        ):
+            from vllm.parser.deepseek_v41 import DeepSeekV41ServingParser
+
+            r_cls = reasoning_parser_cls
+            t_cls = tool_parser_cls
+
+            class _DeepSeekV41Parser(DeepSeekV41ServingParser):
+                reasoning_parser_cls = r_cls
+                tool_parser_cls = t_cls
+                tool_strict_level = strict_level
+
+            return _DeepSeekV41Parser
+
         from vllm.parser.abstract_parser import DelegatingParser
 
         r_cls = reasoning_parser_cls

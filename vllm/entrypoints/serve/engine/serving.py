@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
 from http import HTTPStatus
+from typing import Any, ClassVar
+
+from spark_ds41.direct_io import weightless
 
 from fastapi import Request
 
@@ -29,6 +32,7 @@ from vllm.utils import random_uuid
 
 
 class BaseServing:
+    serves_steered_model: ClassVar[bool] = False
     def __init__(
         self,
         models: OpenAIServingModels | OpenAIModelRegistry,
@@ -54,6 +58,14 @@ class BaseServing:
             self.request_logger.log_request_body(request)
 
         error_response = None
+        if weightless.is_steered_model(request.model) and (
+            not self.serves_steered_model or getattr(request, "use_beam_search", False)
+        ):
+            return self.create_error_response(
+                message=f"The model `{request.model}` is served by chat completions, "
+                "completions, responses and messages, without beam search.",
+                param="model",
+            )
 
         if self._is_model_supported(request.model):
             return None
@@ -85,6 +97,33 @@ class BaseServing:
             status_code=HTTPStatus.NOT_FOUND,
             param="model",
         )
+
+    def _default_sampling_params_for(self, request: AnyRequest) -> dict[str, Any]:
+        model_name = getattr(request, "model", None)
+        return weightless.sampling_defaults(model_name, self.default_sampling_params)
+
+    def _mark_steering(
+        self, request: AnyRequest, sampling_params: SamplingParams | BeamSearchParams
+    ) -> None:
+        """Mark a request to a steered model alias in its sampling
+        parameters, and clear any caller-supplied marks."""
+        if not isinstance(sampling_params, SamplingParams):
+            return
+        model_name = getattr(request, "model", None)
+        is_steered = weightless.is_steered_model(model_name)
+        extra_args = sampling_params.extra_args
+        if is_steered or (
+            extra_args is not None and weightless.EXTRA_ARGS_KEY in extra_args
+        ):
+            extra_args = weightless.mark(extra_args, is_steered)
+        sampling_params.extra_args = extra_args
+
+    def _served_model_name(
+        self, request: AnyRequest, lora_request: LoRARequest | None
+    ) -> str:
+        if lora_request is None and weightless.is_steered_model(request.model):
+            return request.model
+        return self.models.model_name(lora_request)
 
     def _is_model_supported(self, model_name: str | None) -> bool:
         if not model_name:

@@ -19,6 +19,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
     build_per_request_timing_metrics,
+    build_sink_usage,
     build_spec_decoding_metrics,
     clamp_prompt_logprobs,
     completion_top_logprobs_limit,
@@ -137,6 +138,7 @@ def _delta_frame_template(
 
 
 class OpenAIServingCompletion(GenerateBaseServing):
+    serves_steered_model = True
     def __init__(
         self,
         engine_client: EngineClient,
@@ -266,10 +268,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
             else:
                 sampling_params = request.to_sampling_params(
                     max_tokens,
-                    self.default_sampling_params,
+                    self._default_sampling_params_for(request),
                 )
                 if len(engine_inputs) > 1:
                     self._set_prompt_transfer_id(sampling_params, i)
+            self._mark_steering(request, sampling_params)
 
             request_id_item = f"{request_id}-{i}"
 
@@ -314,7 +317,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         result_generator = merge_async_iterators(*generators)
 
-        model_name = self.models.model_name(lora_request)
+        model_name = self._served_model_name(request, lora_request)
         num_prompts = len(engine_inputs)
 
         # Streaming response
@@ -674,6 +677,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 final_usage_info.prompt_tokens_details = PromptTokenUsageInfo(
                     cached_tokens=num_cached_tokens
                 )
+            final_usage_info.sink_rejection = build_sink_usage(last_res)
 
             if include_usage:
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -853,6 +857,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             usage.prompt_tokens_details = PromptTokenUsageInfo(
                 cached_tokens=last_final_res.num_cached_tokens
             )
+        usage.sink_rejection = build_sink_usage(last_final_res)
 
         request_metadata.final_usage_info = usage
 

@@ -132,6 +132,18 @@ class CompletionTokenUsageInfo(OpenAIBaseModel):
     reasoning_tokens: int = 0
 
 
+class SinkUsageInfo(OpenAIBaseModel):
+    """Attention-sink events of the request's generation."""
+
+    flagged_rows: int = 0
+    flagged_draft_zero: int = 0
+    flagged_drafter: int = 0
+    flagged_prompt: int = 0
+    draft_zero_rejections: int = 0
+    draft_cuts: int = 0
+    fallthroughs: int = 0
+
+
 class UsageInfo(OpenAIBaseModel):
     prompt_tokens: int = 0
     total_tokens: int = 0
@@ -140,3 +152,6 @@ class UsageInfo(OpenAIBaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     completion_tokens_details: CompletionTokenUsageInfo | None = None
+    sink_rejection: SinkUsageInfo | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

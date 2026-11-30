@@ -243,11 +243,25 @@ class BaseRenderer(ABC, Generic[_T]):
         # Pool last: multimodal processors may add tokens while they are
         # created, and the pooled copies only see tokens added before this.
         if isinstance(self.tokenizer, HfTokenizer):
-            maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
+            maybe_make_thread_pool(self.tokenizer, 0 if pool_workers > 1 else 1)
+            if (
+                pool_workers > 1
+                and self._executor is not None
+                and hasattr(self.tokenizer, "encode")
+            ):
+                self._executor.submit(self.tokenizer.encode, " ")
 
     def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
         """Replace startup template defaults, or clear them with None."""
         self.chat_template_config = config
+
+    @property
+    def chat_template(self) -> str | None:
+        return (
+            self.chat_template_config.chat_template
+            if self.chat_template_config is not None
+            else None
+        )
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
@@ -309,6 +323,8 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_processor_cache = self._mm_processor_cache
         if mm_processor_cache is not None:
             mm_processor_cache.clear_cache()
+        if self.mm_processor is not None:
+            self.mm_processor.clear_prefix_metadata_cache()
 
         if self._mm_cache_stats is not None:
             self._mm_cache_stats.reset = True
@@ -360,6 +376,7 @@ class BaseRenderer(ABC, Generic[_T]):
                     finally:
                         if mm_processor_only_cache:
                             mm_processor_only_cache.clear_cache()
+                        self.mm_processor.clear_prefix_metadata_cache()
         finally:
             self._mm_warmup_done = True
 

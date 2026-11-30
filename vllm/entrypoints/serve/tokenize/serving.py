@@ -28,6 +28,7 @@ from vllm.tokenizers import TokenizerLike
 
 
 class ServingTokenization(BaseServing):
+    serves_steered_model = True
     def __init__(
         self,
         models: OpenAIServingModels | OpenAIModelRegistry,

@@ -441,6 +441,8 @@ class OnlineRenderer:
         Renderers that do not apply a Jinja chat template get schema lines.
         """
         renderer = self.renderer
+        if getattr(renderer, "renders_tool_reference", False):
+            return True
         if not isinstance(renderer, HfRenderer) or renderer.tokenizer is None:
             return False
         chat_template = renderer.resolve_chat_template(tool_dicts)

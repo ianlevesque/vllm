@@ -847,6 +847,7 @@ class SimpleStreamingState:
     # End of the custom-tool arguments decoded into tool_call_payload, or -1
     # once they need a full decode.
     tool_call_payload_end: int = 0
+    has_emitted_tool_call_delta: bool = False
     current_state: _StateType = field(default_factory=lambda: _StateType.NONE)
 
 
@@ -1087,6 +1088,7 @@ def emit_simple_tool_call_open(
     state.tool_call_payload = ""
     state.tool_call_payload_end = 0
     state.accumulated_text = ""
+    state.has_emitted_tool_call_delta = False
     item: ResponseOutputItem
     if is_tool_search:
         item = make_tool_search_call(
@@ -1165,6 +1167,7 @@ def emit_simple_tool_call_delta(
         # There is no delta event for tool_search_call arguments; they are
         # sent in full with the item's done event.
         return []
+    state.has_emitted_tool_call_delta = True
     if state.tool_call_is_custom:
         return _emit_custom_tool_input_delta(state, _custom_tool_input_prefix(state))
     return [
@@ -1212,16 +1215,18 @@ def emit_simple_tool_call_done(
             input=payload,
         )
     else:
-        events = [
-            ResponseFunctionCallArgumentsDoneEvent(
-                type="response.function_call_arguments.done",
-                sequence_number=-1,
-                output_index=state.output_index,
-                item_id=state.current_item_id,
-                arguments=state.accumulated_text,
-                name=state.tool_call_name,
+        events = []
+        if state.has_emitted_tool_call_delta:
+            events.append(
+                ResponseFunctionCallArgumentsDoneEvent(
+                    type="response.function_call_arguments.done",
+                    sequence_number=-1,
+                    output_index=state.output_index,
+                    item_id=state.current_item_id,
+                    arguments=state.accumulated_text,
+                    name=state.tool_call_name,
+                )
             )
-        ]
         item = ResponseFunctionToolCall(
             type="function_call",
             name=state.tool_call_name,
@@ -1243,6 +1248,9 @@ def emit_simple_tool_call_done(
     state.tool_call_namespace = None
     state.tool_call_is_custom = False
     state.tool_call_is_tool_search = False
+    state.tool_call_payload = ""
+    state.tool_call_payload_end = 0
+    state.has_emitted_tool_call_delta = False
     state.current_state = _StateType.NONE
     return events
 
