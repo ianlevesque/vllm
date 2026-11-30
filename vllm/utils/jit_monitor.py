@@ -67,6 +67,8 @@ def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
     global _active, _mode, _verbose
     if _active:
         return
+    if mode == "off":
+        return
     if mode not in ("warn", "error"):
         raise ValueError(f"Unsupported JIT monitor mode: {mode!r}")
     _active = True

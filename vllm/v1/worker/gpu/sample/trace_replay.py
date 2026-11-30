@@ -43,6 +43,15 @@ class TraceReplayState:
         self.trace_len.copy_to_uva()
         self.trace_token_ids.apply_write()
 
+    def register_warmups(self) -> None:
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        self.trace_token_ids.register_warmup()
+        if use_tilelang_runner_kernels():
+            from spark_ds41.sampling import tilelang_sampling
+
+            tilelang_sampling.declare(tilelang_sampling.trace_replay_calls)
+
     def apply_trace(
         self,
         sampled: torch.Tensor,
@@ -121,6 +130,20 @@ def apply_trace_tokens(
     prompt_len: torch.Tensor,
 ) -> None:
     """Overwrite `sampled` in place with trace tokens for the current step."""
+    from spark_ds41 import use_tilelang_runner_kernels
+
+    if sampled.is_cuda and use_tilelang_runner_kernels():
+        from spark_ds41.sampling import tilelang_sampling
+
+        tilelang_sampling.apply_trace_tokens(
+            sampled,
+            idx_mapping,
+            trace_token_ids,
+            trace_len,
+            total_len,
+            prompt_len,
+        )
+        return
     num_reqs = idx_mapping.shape[0]
     _trace_replay_kernel[(num_reqs,)](
         sampled,

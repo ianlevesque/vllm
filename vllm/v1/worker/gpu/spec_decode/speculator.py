@@ -148,6 +148,10 @@ class BaseSpeculator(ABC):
         requests have finished. No-op by default."""
         return
 
+    def reset_attn(self) -> None:
+        """Release objects derived from a target KV-cache allocation."""
+        return None
+
     def update_max_model_len(self, max_model_len: int) -> None:
         """Apply a reduced max_model_len. Auto-fit can call this after capture,
         when CUDA graphs no longer see Python values. No-op by default."""
@@ -440,6 +444,28 @@ class DraftModelSpeculator(BaseSpeculator):
         self.target_attn_groups = target_attn_groups
         self._configure_decode_metadata_update()
 
+    def reset_attn(self) -> None:
+        """Release attention builders, tables, and graphs created by set_attn."""
+        self.pcp_manager = None
+        for name in (
+            "model_state",
+            "kv_cache_config",
+            "attn_groups",
+            "attn_cg_support",
+            "block_tables",
+            "target_attn_groups",
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+        for name in (
+            "prefill_cudagraph_manager",
+            "decode_cudagraph_manager",
+            "cudagraph_manager",
+            "query_cudagraph_manager",
+        ):
+            if hasattr(self, name):
+                setattr(self, name, None)
+
     def _build_drafter_attn_metadata(
         self,
         input_batch: InputBatch,
@@ -502,6 +528,7 @@ class DraftModelSpeculator(BaseSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
         slot_mappings: torch.Tensor | None = None,
+        max_query_len: int | None = None,
     ) -> dict[str, Any] | None:
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # A FULL graph replays a captured shape whose padded requests each hold
@@ -519,7 +546,10 @@ class DraftModelSpeculator(BaseSpeculator):
             query_start_loc_np[: num_reqs + 1]
         )
         query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
-        max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
+        if max_query_len is None:
+            max_query_len = int(
+                (query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max()
+            )
         block_tables = [
             x[:num_reqs_padded] for x in self.block_tables.input_block_tables
         ]
@@ -534,17 +564,30 @@ class DraftModelSpeculator(BaseSpeculator):
             out=draft_seq_lens_cpu_upper_bound[:num_reqs],
         )
         draft_seq_lens_cpu_upper_bound[:num_reqs].clamp_(max=self.max_model_len)
-        if dcp_local_seq_lens is None and self.dcp_size > 1:
+        dcp_size = getattr(self, "dcp_size", getattr(self.block_tables, "cp_size", 1))
+        if dcp_local_seq_lens is None and dcp_size > 1:
             # Draft steps advance and rewind their own global sequence lengths,
             # so the target model's DCP-local lengths may already be stale.
             dcp_local_seq_lens = prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
                 self.input_buffers.seq_lens,
                 num_reqs,
-                self.dcp_size,
+                dcp_size,
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
+        prepare_draft = getattr(self.model_state, "prepare_draft_attn_metadata", None)
+        model_specific_attn_metadata = (
+            prepare_draft(
+                idx_mapping=self.idx_mapping,
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
+                draft_index=step,
+            )
+            if callable(prepare_draft)
+            else None
+        )
+        positions = getattr(self.input_buffers, "positions", None)
         attn_metadata = build_attn_metadata(
             attn_groups=self.attn_groups,
             num_reqs=num_reqs_padded,
@@ -566,8 +609,9 @@ class DraftModelSpeculator(BaseSpeculator):
             kv_cache_config=self.kv_cache_config,
             causal=causal,
             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
-            positions=self.input_buffers.positions[:num_tokens],
+            positions=None if positions is None else positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
+            model_specific_attn_metadata=model_specific_attn_metadata,
         )
         return attn_metadata
 
@@ -655,6 +699,12 @@ class DraftModelSpeculator(BaseSpeculator):
             sampled = greedy_argmax(logits)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
+
+    @property
+    def tp_invariant_confidence(self) -> bool:
+        """Whether every TP rank computes bitwise-identical draft confidences
+        when TP reductions are rank-ordered."""
+        return bool(getattr(self.acceptance_estimator, "tp_invariant", False))
 
     def _maybe_predict_acceptance(
         self, logits: torch.Tensor, idx_mapping: torch.Tensor, draft_step: torch.Tensor
@@ -783,6 +833,7 @@ class DraftModelSpeculator(BaseSpeculator):
             step=step,
             causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
+            max_query_len=num_query_per_req if num_reqs > 0 else 0,
         )
 
     def _update_draft_decode_metadata(
