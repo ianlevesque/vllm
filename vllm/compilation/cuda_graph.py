@@ -27,6 +27,22 @@ from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
 
+_TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
+
+
+def _new_cudagraph(*, keep_graph: bool = False) -> torch.cuda.CUDAGraph:
+    if torch.cuda.CUDAGraph is _TORCH_CUDA_GRAPH:
+        try:
+            from spark_ds41.runner.cudagraph import PriorityCUDAGraph
+
+            return PriorityCUDAGraph(keep_graph=keep_graph)
+        except Exception:
+            pass
+    try:
+        return torch.cuda.CUDAGraph(keep_graph=keep_graph)
+    except TypeError:
+        return torch.cuda.CUDAGraph()
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CUDAGraphStat:
@@ -172,7 +188,17 @@ class CUDAGraphWrapper:
     def clear_all_graphs(cls) -> None:
         """Clear captured graphs from all CUDAGraphWrapper instances."""
         for instance in list(cls._all_instances):
-            instance.clear_graphs()
+            clear_fn = getattr(instance, "clear_graphs", None)
+            if callable(clear_fn):
+                clear_fn()
+
+    @classmethod
+    def reset_all_graphs(cls) -> None:
+        """Destroy captured graph executables without releasing their entries."""
+        for instance in list(cls._all_instances):
+            reset_fn = getattr(instance, "reset_graphs", None)
+            if callable(reset_fn):
+                reset_fn()
 
     def __init__(
         self,
@@ -231,6 +257,14 @@ class CUDAGraphWrapper:
     def clear_graphs(self) -> None:
         self.concrete_cudagraph_entries.clear()
 
+    def reset_graphs(self) -> None:
+        """Destroy graph executables while retaining entry-owned tensors."""
+        for entry in self.concrete_cudagraph_entries.values():
+            graph = entry.cudagraph
+            if graph is not None:
+                graph.reset()
+                entry.cudagraph = None
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
         if not is_forward_context_available():
             # No forward context means we are outside the normal
@@ -278,7 +312,7 @@ class CUDAGraphWrapper:
                 x.data_ptr() for x in args if isinstance(x, torch.Tensor)
             ]
             entry.input_addresses = input_addresses
-            cudagraph = torch.cuda.CUDAGraph()
+            cudagraph = _new_cudagraph(keep_graph=False)
 
             with ExitStack() as stack:
                 if self.cudagraph_options.gc_disable:

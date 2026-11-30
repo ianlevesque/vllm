@@ -3,7 +3,7 @@
 import contextlib
 from collections.abc import Generator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -122,8 +122,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_sampled_tokens: torch.Tensor,
         main_stream: torch.Stream,
         copy_stream: torch.Stream,
-        check_ep_fault: bool,
-        pending_aux_output: "PendingAuxOutput | None",
+        check_ep_fault: bool = False,
+        pending_aux_output: "PendingAuxOutput | None" = None,
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
     ):
@@ -134,11 +134,34 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
-        self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.num_drafted_tokens_per_req = (
+            num_drafted_tokens_per_req.clone()
+            if num_drafted_tokens_per_req is not None
+            else None
+        )
+        self.num_verified_tokens_per_req = (
+            num_verified_tokens_per_req.clone()
+            if num_verified_tokens_per_req is not None
+            else None
+        )
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
+        self._copy_stream = copy_stream
+        self.copy_draft_alloc: torch.Tensor | None = None
+        self.copy_draft_alloc_np: np.ndarray | None = None
+        self.copy_draft_alloc_event: torch.Event | None = None
+        self._copy_draft_alloc_same_stream: bool = False
+        sink = getattr(sampler_output, "sink", None)
+        sampled_token_ids = sampler_output.sampled_token_ids
+        if sink is not None and sink.tokens is not None:
+            assert sink.num_tokens is not None
+            sampled_token_ids = sink.tokens
+            num_sampled_tokens = sink.num_tokens
+            self.num_sampled_tokens = num_sampled_tokens
+        self.sink_events: np.ndarray | None = None
+        self.sink_recovered_logprobs: np.ndarray | None = None
+        self.sink_recovered_ranks: np.ndarray | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
@@ -147,7 +170,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
 
-            self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
+            self.sampled_token_ids = async_copy_to_np(sampled_token_ids)
+            if sink is not None:
+                self.sink_events = async_copy_to_np(sink.events)
+                if sink.recovered_logprobs is not None:
+                    assert sink.recovered_ranks is not None
+                    self.sink_recovered_logprobs = async_copy_to_np(
+                        sink.recovered_logprobs
+                    )
+                    self.sink_recovered_ranks = async_copy_to_np(sink.recovered_ranks)
             self.logprobs_tensors: LogprobsTensors | None = None
             if sampler_output.logprobs_tensors is not None:
                 self.logprobs_tensors = (
@@ -158,13 +189,13 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
             self.num_drafted_tokens_per_req_np = (
-                async_copy_to_np(num_drafted_tokens_per_req)
-                if num_drafted_tokens_per_req is not None
+                async_copy_to_np(self.num_drafted_tokens_per_req)
+                if self.num_drafted_tokens_per_req is not None
                 else None
             )
             self.num_verified_tokens_per_req_np = (
-                async_copy_to_np(num_verified_tokens_per_req)
-                if num_verified_tokens_per_req is not None
+                async_copy_to_np(self.num_verified_tokens_per_req)
+                if self.num_verified_tokens_per_req is not None
                 else None
             )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
@@ -189,8 +220,48 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def attach_copy_draft_alloc(
+        self,
+        copy_draft_alloc: Any,
+        copy_stream: torch.Stream,
+        main_stream: torch.Stream,
+        *,
+        num_reqs: int | None = None,
+        alloc_event: torch.Event | None = None,
+    ) -> None:
+        self.copy_draft_alloc_event = (
+            alloc_event if alloc_event is not None else torch.Event(blocking=True)
+        )
+        self._copy_draft_alloc_same_stream = (
+            copy_stream is self._copy_stream or copy_stream == self._copy_stream
+        )
+        if hasattr(copy_draft_alloc, "copy_to_cpu"):
+            n = copy_draft_alloc.gpu.shape[0] if num_reqs is None else num_reqs
+            self.copy_draft_alloc = copy_draft_alloc.gpu[:n]
+            with stream(copy_stream, main_stream):
+                copy_stream.wait_stream(main_stream)
+                copy_draft_alloc.copy_to_cpu(n)
+                self.copy_draft_alloc_np = copy_draft_alloc.np[:n]
+                self.copy_draft_alloc_event.record(copy_stream)
+            return
+        self.copy_draft_alloc = copy_draft_alloc.clone()
+        with stream(copy_stream, main_stream):
+            copy_stream.wait_stream(main_stream)
+            self.copy_draft_alloc_np = async_copy_to_np(self.copy_draft_alloc)
+            self.copy_draft_alloc_event.record(copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
-        self.copy_event.synchronize()
+        synced_draft_alloc = bool(
+            self.copy_draft_alloc_np is not None
+            and self.copy_draft_alloc_event is not None
+            and getattr(self, "_copy_draft_alloc_same_stream", False)
+        )
+        if synced_draft_alloc:
+            # copy_draft_alloc_event was recorded on the same copy_stream after
+            # copy_event, so synchronizing it waits for both D2H transfers once.
+            self.copy_draft_alloc_event.synchronize()
+        else:
+            self.copy_event.synchronize()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -202,11 +273,20 @@ class AsyncOutput(AsyncModelRunnerOutput):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
         if self.num_drafted_tokens_per_req_np is not None:
-            assert self.num_verified_tokens_per_req_np is not None
-            num_drafted = self.num_drafted_tokens_per_req_np.tolist()
-            num_verified = self.num_verified_tokens_per_req_np.tolist()
-            self.model_runner_output.num_drafted_tokens_per_req = num_drafted
-            self.model_runner_output.num_verified_tokens_per_req = num_verified
+            self.model_runner_output.num_drafted_tokens_per_req = (
+                self.num_drafted_tokens_per_req_np.tolist()
+            )
+        if self.num_verified_tokens_per_req_np is not None:
+            self.model_runner_output.num_verified_tokens_per_req = (
+                self.num_verified_tokens_per_req_np.tolist()
+            )
+        if self.copy_draft_alloc_np is not None:
+            assert self.copy_draft_alloc_event is not None
+            if not synced_draft_alloc:
+                self.copy_draft_alloc_event.synchronize()
+            self.model_runner_output.copy_draft_alloc = (
+                self.copy_draft_alloc_np.tolist()
+            )
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (
@@ -216,6 +296,19 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.num_nans is not None:
             self.model_runner_output.num_nans_in_logits = dict(
                 zip(self.model_runner_output.req_ids, self.num_nans.tolist())
+            )
+        if self.sink_events is not None:
+            from spark_ds41.sampling.sink import events_to_dict
+
+            self.model_runner_output.sink_events = events_to_dict(
+                self.sink_events.tolist(),
+                self.model_runner_output.req_ids,
+                self.sink_recovered_logprobs.tolist()
+                if self.sink_recovered_logprobs is not None
+                else None,
+                self.sink_recovered_ranks.tolist()
+                if self.sink_recovered_ranks is not None
+                else None,
             )
             if envs.VLLM_RAISE_ON_LOGIT_NANS:
                 raise_if_nan_logits(self.model_runner_output.num_nans_in_logits)

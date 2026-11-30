@@ -31,6 +31,17 @@ def init_speculator(
     assert speculative_config is not None
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class
+    from spark_ds41 import is_sm120_family, use_tilelang_runner_kernels
+
+    if (
+        is_sm120_family()
+        and speculative_config.method == "dspark"
+        and getattr(vllm_config.model_config, "architecture", None)
+        == "DeepseekV41ForCausalLM"
+    ):
+        qualname = "spark_ds41.spec_decode.dspark.DSparkSpeculator"
+    elif speculative_config.method == "dflash" and use_tilelang_runner_kernels():
+        qualname = "spark_ds41.spec_decode.dflash.DFlashSpeculator"
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
     speculator_cls = resolve_obj_by_qualname(qualname)

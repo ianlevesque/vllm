@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -22,6 +22,8 @@ class SamplerOutput:
     num_sampled: torch.Tensor
     num_rejected: torch.Tensor
     sampling_mask_tensors: SamplingMaskTensors | None = None
+    sink_alternates: Any = None
+    sink: Any = None
 
 
 @triton.jit
@@ -168,6 +170,34 @@ class SamplingMaskTensors(NamedTuple):
         rows_per_request: int = 1,
     ) -> SamplingMaskTensors:
         """Capture the finite-logit support of every row with a sampled token."""
+        from spark_ds41 import use_tilelang_runner_kernels
+
+        if (
+            rows_per_request == 1
+            and logits.shape[0] == num_sampled_tokens.shape[0]
+            and logits.is_cuda
+            and use_tilelang_runner_kernels()
+        ):
+            from spark_ds41.sampling import tilelang_sampling
+
+            num_reqs, vocab_size = logits.shape
+            kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
+            device = logits.device
+            token_ids = torch.empty((num_reqs, kept), dtype=torch.int32, device=device)
+            packed_mask = torch.empty(
+                (num_reqs, (vocab_size + 7) // 8), dtype=torch.uint8, device=device
+            )
+            counts = torch.empty(num_reqs, dtype=torch.int32, device=device)
+            tilelang_sampling.compact_sampling_mask(
+                logits,
+                num_sampled_tokens,
+                token_ids,
+                packed_mask,
+                counts,
+                vocab_size,
+                kept,
+            )
+            return cls(token_ids, packed_mask, counts, vocab_size, 1)
         if current_platform.is_xpu():
             compact_sampling_mask = _compact_sampling_mask_xpu
         else:

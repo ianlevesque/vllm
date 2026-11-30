@@ -86,6 +86,8 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        self.needs_non_temperature_logits_processing = self.may_mask_logits
+        self.sink = None
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -117,6 +119,11 @@ class Sampler:
         self.logprob_token_ids_state.apply_staged_writes()
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
+
+    def any_non_temperature_logits_processing(
+        self, idx_mapping_np: np.ndarray
+    ) -> bool:
+        return bool(np.any(self.may_mask_logits[idx_mapping_np]))
 
     def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or

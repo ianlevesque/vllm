@@ -40,6 +40,23 @@ class ModelSpecificAttnMetadata:
 
 
 class ModelState(ABC):
+    single_request_prefill_cudagraph_tokens: int = 0
+    """Optional exact-row, single-request piecewise capture outside decode sizes."""
+
+    def can_use_single_request_prefill_graph(self, num_reqs, num_tokens, req_ids):
+        return False
+
+    def compacts_short_queries(self, batch_req_state) -> bool:
+        return False
+
+    def finalize_cudagraph_inputs(self, model_inputs, cg_mode):
+        return None
+
+    def prepare_draft_attn_metadata(self, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+    specialize_full_decode_graphs: ClassVar[bool] = False
+    """Capture decode-specific graphs alongside general full-model graphs."""
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
 

@@ -77,7 +77,7 @@ class ActiveKVConnector(KVConnector):
 
         # A KV producer reports each new request's M-RoPE position delta so the
         # scheduler can pass it on to the decode instance.
-        kv_transfer_config = vllm_config.kv_transfer_config
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
         self._reports_mrope_position_deltas = (
             kv_transfer_config is not None and kv_transfer_config.is_kv_producer
         )

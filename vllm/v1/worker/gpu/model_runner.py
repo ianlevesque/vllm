@@ -49,6 +49,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tensor_model_parallel_rank,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -137,6 +138,7 @@ from vllm.v1.worker.gpu.input_batch import (
     expand_idx_mapping,
     post_update,
     post_update_num_computed_tokens,
+    assign_dummy_blocks,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
     set_dummy_context,
@@ -169,11 +171,20 @@ from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
-from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
-    AdaptiveVerificationManager,
-    maybe_create_adaptive_verification_manager,
-    resolve_adaptive_cudagraph_mode,
-)
+from spark_ds41 import is_sm120_family as _is_sm120_family
+
+if _is_sm120_family():
+    from spark_ds41.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        maybe_create_adaptive_verification_manager,
+        resolve_adaptive_cudagraph_mode,
+    )
+else:
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        maybe_create_adaptive_verification_manager,
+        resolve_adaptive_cudagraph_mode,
+    )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -206,7 +217,10 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
-class GPUModelRunner(LoRAModelRunnerMixin):
+from spark_ds41.runner.mixin import SparkModelRunnerMixin
+
+
+class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -295,7 +309,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_cache = EncoderCache()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
-        self.num_speculative_steps = vllm_config.num_speculative_tokens
+        self.num_speculative_steps = getattr(
+            vllm_config, "num_verification_tokens", vllm_config.num_speculative_tokens
+        )
+        self.num_draft_steps = vllm_config.num_speculative_tokens
+        self.copy_drafter: Any = None
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -327,8 +345,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculative_config.uses_aux_hidden_states
             )
 
+        copy_drafts_cfg = (
+            getattr(self.speculative_config, "copy_drafts", None)
+            if self.speculative_config is not None
+            else None
+        )
+        if copy_drafts_cfg is not None and self.speculator is not None:
+            from spark_ds41.sampling.copy_drafts import CopyDrafter
+            self.copy_drafter = CopyDrafter(
+                copy_drafts_cfg,
+                self.req_states,
+                num_draft_steps=self.num_draft_steps,
+                device=self.device,
+            )
+
         # Draft tokens propagation - for spec-dec + struct outputs.
-        self.draft_tokens_handler = DraftTokensHandler(self.device)
+        self.draft_tokens_handler = DraftTokensHandler(
+            self.device,
+            track_consumed_drafts=bool(
+                getattr(self.scheduler_config, "async_scheduling", False)
+            ),
+        )
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -379,6 +416,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
+        self._pending_post_prefill_cache_flush: bool = False
+        self._last_batch_cg_mode: CUDAGraphMode = CUDAGraphMode.NONE
+        self.layer_progress = None
+        from spark_ds41.sampling.sink import SinkConfig
+
+        self.sink_config = SinkConfig.for_model(vllm_config)
+        self.sink: Any = None
+        self._sink_decoding = torch.zeros(
+            self.max_num_reqs, dtype=torch.int8, device=self.device
+        )
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
@@ -420,44 +467,63 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_loader = get_model_loader(self.vllm_config.load_config)
             logger.info_once("Loading model from scratch...")
 
-            # Capture warmup providers selected while constructing the model.
-            with self.jit_warmup_registry.activate():
-                self.model = model or model_loader.load_model(
-                    vllm_config=self.vllm_config,
-                    model_config=self.vllm_config.model_config,
-                )
-            log_layer_backends(self.model, self.vllm_config.model_config)
-            if self.lora_config:
-                self.model = self.load_lora_model(
-                    self.model, self.vllm_config, self.device
-                )
+            from spark_ds41.direct_io.direct_loader import (
+                hold_weight_arena_sponge,
+                trim_held_weight_arena_sponges,
+            )
 
-            if self.use_aux_hidden_state_outputs:
-                assert self.speculative_config is not None
-                set_eagle3_aux_hidden_state_layers(
-                    self.model, self.speculative_config, self.use_pp
-                )
-                if self.pp_handler is not None:
-                    self.pp_handler.configure_aux_hidden_state_relay(self.model)
-            if isinstance(self.speculator, DraftModelSpeculator):
-                with self.draft_context(), self.jit_warmup_registry.activate():
-                    self.speculator.load_model(self.model)
-                    assert self.speculative_config is not None
-                    log_layer_backends(
-                        self.speculator.model,
-                        self.speculative_config.draft_model_config,
+            with hold_weight_arena_sponge(self.device):
+                # Capture warmup providers selected while constructing the model.
+                with self.jit_warmup_registry.activate():
+                    self.model = model or model_loader.load_model(
+                        vllm_config=self.vllm_config,
+                        model_config=self.vllm_config.model_config,
                     )
-                    # The drafter never runs its MoE layers in this mode.
-                    if not self.speculative_config.prefill_context_kv_only:
-                        eplb_models_added = self.eplb.maybe_register_speculator(
-                            self.speculator,
-                            self.speculative_config,
-                            load_dummy_weights,
+                log_layer_backends(self.model, self.vllm_config.model_config)
+                if self.lora_config:
+                    self.model = self.load_lora_model(
+                        self.model, self.vllm_config, self.device
+                    )
+
+                if self.use_aux_hidden_state_outputs:
+                    assert self.speculative_config is not None
+                    set_eagle3_aux_hidden_state_layers(
+                        self.model, self.speculative_config, self.use_pp
+                    )
+                    if self.pp_handler is not None:
+                        self.pp_handler.configure_aux_hidden_state_relay(self.model)
+                if isinstance(self.speculator, DraftModelSpeculator):
+                    trim_held_weight_arena_sponges(self.device)
+                    with self.draft_context(), self.jit_warmup_registry.activate():
+                        self.speculator.load_model(self.model)
+                        assert self.speculative_config is not None
+                        log_layer_backends(
+                            self.speculator.model,
+                            self.speculative_config.draft_model_config,
                         )
-                    self.speculator.free_unused_weights(self.model)
+                        # The drafter never runs its MoE layers in this mode.
+                        if not self.speculative_config.prefill_context_kv_only:
+                            eplb_models_added = self.eplb.maybe_register_speculator(
+                                self.speculator,
+                                self.speculative_config,
+                                load_dummy_weights,
+                            )
+                        self.speculator.free_unused_weights(self.model)
+        from spark_ds41.worker import display_carveout
+        if display_carveout.required():
+            display_carveout.confirm_streamed_weights(
+                self.model,
+                self.device,
+                getattr(self.speculator, "model", None),
+            )
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
+        if envs.VLLM_LATE_ADMISSION_LAYER >= 0 and not self.use_pp:
+            from spark_ds41.worker.late_admission import LayerProgress
+            self.layer_progress = LayerProgress(
+                self.model, envs.VLLM_LATE_ADMISSION_LAYER
+            )
         logger.info(
             "Model loading took %s GiB memory and %.6f seconds",
             format_gib(m.consumed_memory),
@@ -474,6 +540,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.decode_query_len = (
             self.num_speculative_steps
+            + self.model_state.num_new_sampled_tokens_per_step
+        )
+        self.uniform_decode_query_len = (
+            self.num_draft_steps
             + self.model_state.num_new_sampled_tokens_per_step
         )
 
@@ -520,8 +590,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     register_top_k_top_p_warmups,
                 )
 
-                with self.jit_warmup_registry.activate():
-                    register_top_k_top_p_warmups()
+                if not self._use_spark_tilelang:
+                    with self.jit_warmup_registry.activate():
+                        register_top_k_top_p_warmups()
 
             sampler_kwargs: dict[str, Any] = {
                 "vllm_config": self.vllm_config,
@@ -537,7 +608,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "custom_logits_processors": custom_logits_processors,
             }
             if self.vllm_config.watermark_config is None:
-                self.sampler = Sampler(**sampler_kwargs)
+                if self._use_spark_tilelang:
+                    from spark_ds41.sampling.sampler import Sampler as SparkSampler
+                    self.sampler = SparkSampler(**sampler_kwargs)
+                else:
+                    self.sampler = Sampler(**sampler_kwargs)
             else:
                 wm_config = self.vllm_config.watermark_config
                 watermarker = create_watermarker(wm_config)
@@ -560,7 +635,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
             elif self.speculative_config is not None:
-                self.rejection_sampler = RejectionSampler(
+                _RejSamplerCls = RejectionSampler
+                if self._use_spark_tilelang:
+                    from spark_ds41.sampling.rejection_sampler import (
+                        RejectionSampler as _RejSamplerCls,
+                    )
+                self.rejection_sampler = _RejSamplerCls(
                     self.sampler,
                     self.speculative_config,
                     self.device,
@@ -568,7 +648,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vllm_config.watermark_config
                     ),
                 )
-            self.prompt_logprobs_worker = PromptLogprobsWorker(
+            _PromptLogprobsCls = PromptLogprobsWorker
+            if self._use_spark_tilelang:
+                from spark_ds41.sampling.prompt_logprob import (
+                    PromptLogprobsWorker as _PromptLogprobsCls,
+                )
+            self.prompt_logprobs_worker = _PromptLogprobsCls(
                 self.max_num_reqs,
                 self.device,
                 logprobs_mode=self.model_config.logprobs_mode,
@@ -578,7 +663,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 vocab_size=self.vocab_size,
                 device=self.device,
                 mask_stride=self.decode_query_len,
+                num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
             )
+            if self.sink_config is not None:
+                self._init_sink(self.sink_config, custom is not None)
 
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
@@ -623,7 +711,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return self.model
 
     def get_draft_model(self) -> nn.Module | None:
-        speculator = self.speculator
+        speculator = getattr(self, "speculator", None)
         if not isinstance(speculator, DraftModelSpeculator):
             return None
         return speculator.model
@@ -760,20 +848,75 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
         # no confidence head, so it holds the effective value.
-        self.adaptive_verification = maybe_create_adaptive_verification_manager(
-            enable_adaptive_verification=getattr(
-                self.speculator, "enable_adaptive_verification", False
-            ),
-            attn_groups=self.attn_groups,
-            req_states=self.req_states,
-            query_start_loc=self.input_buffers.query_start_loc,
-            num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
-            max_total_logits=get_max_chunk_logits(self.vocab_size),
-            vllm_config=self.vllm_config,
-            target_layer_names=target_attn_layer_names,
-            additional_attn_cg_support=additional_attn_cg_support,
-            copy_admitted_drafts_to_host=self.batch_sharder is not None,
-        )
+        if self._use_spark_tilelang and getattr(
+            self.speculator, "enable_adaptive_verification", False
+        ):
+            from spark_ds41.spec_decode.adaptive_verification import (
+                maybe_create_adaptive_verification_manager as _spark_av_factory,
+            )
+            sc = self.speculative_config
+            _av_kw: dict[str, Any] = {
+                "enable_adaptive_verification": True,
+                "attn_groups": self.attn_groups,
+                "attn_cg_support": attn_cg_support,
+                "req_states": self.req_states,
+                "query_start_loc": self.input_buffers.query_start_loc,
+                "num_bonus_tokens": self.model_state.num_new_sampled_tokens_per_step,
+                "max_total_logits": get_max_chunk_logits(self.vocab_size),
+                "vllm_config": self.vllm_config,
+                "target_layer_names": target_attn_layer_names,
+                "additional_attn_cg_support": additional_attn_cg_support,
+                "planned_confidences": self.copy_drafter is not None,
+                "tp_invariant_confidence": bool(
+                    getattr(self.speculator, "tp_invariant_confidence", True)
+                ),
+                "copy_admitted_drafts_to_host": self.batch_sharder is not None,
+                "calibrated_confidence": lambda: bool(
+                    (
+                        getattr(
+                            getattr(self.speculator, "acceptance_estimator", None),
+                            "is_calibrated",
+                            False,
+                        )
+                        or getattr(
+                            getattr(self.speculator, "acceptance_estimator", None),
+                            "_refits",
+                            0,
+                        )
+                        > 0
+                    )
+                    and getattr(self.speculator, "use_confidence_head", False)
+                ),
+            }
+            if sc is not None:
+                for _k in (
+                    "adaptive_verification_row_cost",
+                    "adaptive_verification_single_req_row_cost_scale",
+                    "adaptive_verification_high_row_cost_scale",
+                    "adaptive_verification_wide_row_cost_knee",
+                    "adaptive_verification_wide_row_cost_scale",
+                ):
+                    _v = getattr(sc, _k, None)
+                    if _v is not None:
+                        _av_kw[_k] = _v
+            self.adaptive_verification = _spark_av_factory(**_av_kw)
+        else:
+            self.adaptive_verification = maybe_create_adaptive_verification_manager(
+                enable_adaptive_verification=getattr(
+                    self.speculator, "enable_adaptive_verification", False
+                ),
+                attn_groups=self.attn_groups,
+                req_states=self.req_states,
+                query_start_loc=self.input_buffers.query_start_loc,
+                num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
+                max_total_logits=get_max_chunk_logits(self.vocab_size),
+                vllm_config=self.vllm_config,
+                target_layer_names=target_attn_layer_names,
+                additional_attn_cg_support=additional_attn_cg_support,
+                copy_admitted_drafts_to_host=self.batch_sharder is not None,
+            )
+
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
@@ -782,6 +925,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+            slot_mapping_circular=[
+                isinstance(g.manager_cls, type)
+                and issubclass(g.manager_cls, CircularBufferManager)
+                for g in kv_cache_groups
+            ],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
             cp_size=self.dcp_size,
@@ -833,6 +981,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            specialize_full_decode=self.model_state.specialize_full_decode_graphs,
+            single_request_prefill_tokens=(
+                self.model_state.single_request_prefill_cudagraph_tokens
+            ),
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -914,6 +1066,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _dummy_run(
         self,
         num_tokens: int,
+        profile_num_reqs: int | None = None,
         *args,
         skip_attn: bool = False,
         uniform_decode: bool = False,
@@ -923,23 +1076,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
+        single_request_prefill: bool = False,
+        profile_all_kv_cache_groups: bool = False,
+        real_rows: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
             )
+        if real_rows and (skip_attn or is_profile or uniform_decode):
+            raise ValueError("real_rows is for the engine grid's dummy steps only.")
 
-        # Create a dummy scheduler output. Standalone AR speculation adds
-        # one correction slot per request during prefill. The scheduler
-        # accounts for these slots, while dummy runs bypass the scheduler.
-        # Adjust the dummy token count only when the expanded draft batch
-        # would exceed the token budget.
-        num_reqs = min(num_tokens, self.max_num_reqs)
+        num_reqs = (
+            1
+            if single_request_prefill
+            else (
+                profile_num_reqs
+                if profile_num_reqs is not None
+                else min(num_tokens, self.max_num_reqs)
+            )
+        )
+        if not 1 <= num_reqs <= min(num_tokens, self.max_num_reqs):
+            raise ValueError(
+                f"Invalid dummy batch shape: {num_tokens=} {profile_num_reqs=}"
+            )
         if uniform_decode:
+            assert not single_request_prefill
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
-        elif self.speculator is not None:
+        elif (
+            self.speculator is not None
+            and not single_request_prefill
+            and profile_num_reqs is None
+        ):
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
             # Every request needs its query tokens plus its draft slots.
@@ -1002,6 +1172,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 context_len=context_len,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
+                profile_all_kv_cache_groups=profile_all_kv_cache_groups,
+                real_dummy_rows=real_rows,
             )
         self.kv_connector.set_disabled(False)
 
@@ -1090,6 +1262,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
+        self._spark_dummy_sampler_run(hidden_states, dummy_input_batch)
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
@@ -1097,8 +1270,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
-    def profile_run(self, randomize_inputs: bool = False) -> None:
-        if self.vllm_config.aux_output_config.enabled:
+    def profile_run(
+        self,
+        randomize_inputs: Any = False,
+        *,
+        prepare_profile_state: Any = None,
+    ) -> None:
+        if callable(randomize_inputs):
+            prepare_profile_state = randomize_inputs
+            randomize_inputs = False
+        if hasattr(self, "_reserve_profile_scratch"):
+            self._reserve_profile_scratch()
+        vllm_cfg = getattr(self, "vllm_config", None)
+        if (
+            vllm_cfg is not None
+            and getattr(vllm_cfg, "aux_output_config", None) is not None
+            and vllm_cfg.aux_output_config.enabled
+        ):
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
@@ -1113,11 +1301,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        dummy_kwargs: dict[str, Any] = {"skip_attn": True, "is_profile": True}
+        if randomize_inputs:
+            dummy_kwargs["randomize_inputs"] = True
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
-            skip_attn=True,
-            is_profile=True,
-            randomize_inputs=randomize_inputs,
+            **dummy_kwargs,
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
@@ -1128,10 +1317,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else:
                 self._dummy_pooler_run(hidden_states)
 
+        # The generic and DeepSeek-specific passes represent separate scheduler
+        # steps. Release the generic outputs so KV admission uses the larger
+        # transient peak instead of an unreachable sum of both passes.
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
+        from spark_ds41.worker.mem_utils import reclaim_uma_memory, trim_host_heap
+
+        reclaim_uma_memory(getattr(self, "device", None), synchronize=False)
+        if prepare_profile_state is not None:
+            self._profile_deepseek_v4_attention(prepare_profile_state)
+        else:
+            self._profile_deepseek_v4_attention()
         self.reset_encoder_cache()
         gc.collect()
+        trim_host_heap()
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:
@@ -1149,14 +1349,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pooling_runner.release_late_interaction_query_cache(query_keys)
 
     @torch.inference_mode()
-    def profile_cudagraph_memory(self) -> int:
+    def profile_cudagraph_memory(
+        self, prepare_profile_state: Any = None
+    ) -> int:
         """Estimate the GPU memory required to capture CUDA graphs."""
         if self.cache_config.enable_extensible_kv_cache:
             # The extensible KV cache measures the capture footprint after warmup.
             return 0
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
-            return _profile_cudagraph_memory(self)
+            if prepare_profile_state is None:
+                return _profile_cudagraph_memory(self)
+            return _profile_cudagraph_memory(self, prepare_profile_state)
 
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
@@ -1187,8 +1391,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
+        from spark_ds41.worker.mem_utils import trim_host_heap
+
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
+            trim_host_heap()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
             with self.maybe_setup_dummy_loras(self.lora_config):
@@ -1213,32 +1420,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             self.lora_config, self
                         ),
                     )
-                    self.model_state.capture_inner_cudagraphs(
-                        input_buffers,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        self.cudagraph_manager.capture_stream,
+                    capture_inner = getattr(
+                        self.model_state, "capture_inner_cudagraphs", None
                     )
+                    if callable(capture_inner):
+                        capture_inner(
+                            input_buffers,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                            self.cudagraph_manager.capture_stream,
+                        )
                     if self.speculator is not None:
+                        torch.accelerator.empty_cache()
+                        trim_host_heap()
                         with self.draft_context():
                             self.speculator.capture()
-                    if self.adaptive_verification is not None and not profile_only:
-                        self.profile_adaptive_verification()
-                        # Release the profiling runs' activations, or the
-                        # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
+                        trim_host_heap()
                     self.kv_connector.reset_capture_state()
 
-            # Warmup activations stay cached on the capture streams, which
-            # nothing allocates from after capture; release them.
-            torch.accelerator.empty_cache()
-            end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+        if (
+            capture_decoder
+            and self.adaptive_verification is not None
+            and not profile_only
+        ):
+            with self.maybe_setup_dummy_loras(self.lora_config):
+                self.profile_adaptive_verification()
+            gc.collect()
+
+        # Warmup activations stay cached on the capture streams, which
+        # nothing allocates from after capture; release them.
+        torch.accelerator.empty_cache()
+        trim_host_heap()
+
+        end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
         if not profile_only:
             # Lock workspace to prevent resizing during execution. A resize after
             # capture frees the static cuda graph buffer.
             lock_workspace()
+            from spark_ds41.worker import display_carveout
+
+            display_carveout.start_checks()
 
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
@@ -1253,6 +1477,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
+        if self.adaptive_verification is None:
+            return
+        if hasattr(self.adaptive_verification, "warm_tail_shapes"):
+            assert self.cudagraph_manager is not None
+            self.adaptive_verification.warm_tail_shapes(
+                self._dummy_run,
+                self.cudagraph_manager.captured_token_counts(),
+            )
+            self.adaptive_verification.load_draft_budget_kernels()
+            return
+        if not hasattr(self.adaptive_verification, "batches_to_profile"):
+            return
         """Seed adaptive verification's cost curves from timed dummy runs, which
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
@@ -1319,6 +1555,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
             # with the updated prompt_token_ids and mm_features.
+            if req_id in self.req_states.req_id_to_index:
+                prepare_update = getattr(
+                    self.model_state, "prepare_streaming_update", None
+                )
+                if prepare_update is not None:
+                    prepare_update(req_id)
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
@@ -1333,6 +1575,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
+            if self.copy_drafter is not None:
+                self.copy_drafter.add_request(req_index)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
 
@@ -1370,6 +1614,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
             self.model_state.apply_staged_writes()
+            if self.adaptive_verification is not None and hasattr(
+                self.adaptive_verification, "apply_staged_writes"
+            ):
+                self.adaptive_verification.apply_staged_writes()
+            if self.copy_drafter is not None:
+                self.copy_drafter.apply_staged_writes()
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
 
@@ -1426,10 +1676,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs, num_toks, max_query_len, decode_graph_eligible=True
             )
 
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        draft_tokens = self._drafter_spec_tokens(scheduler_output)
         # batch_idx -> req_id
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
+            num_tokens_per_req,
+            draft_tokens,
+            getattr(self, "uniform_decode_query_len", self.decode_query_len),
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -1501,10 +1753,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
+        draft_tokens = self._drafter_spec_tokens(scheduler_output)
+        # The general branch also serves a no-draft batch with k != 1, and
+        # compact_batch's budget is only primed when drafts are scheduled.
+        adaptive_verification = self.adaptive_verification if draft_tokens else None
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding[:num_tokens].fill_(False)
-            is_padding[num_tokens:].fill_(True)
+        if envs.VLLM_MOE_SKIP_PADDING or adaptive_verification is not None:
+            if getattr(self, "_use_spark_tilelang", False):
+                from spark_ds41.sampling import tilelang_inputs
+
+                tilelang_inputs.padding_rows(
+                    self.input_buffers.is_padding, num_tokens, num_tokens_after_padding
+                )
+            else:
+                is_padding[:num_tokens].fill_(False)
+                is_padding[num_tokens:].fill_(True)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1514,20 +1777,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         num_reqs = len(req_ids)
 
+        if self.sink is not None:
+            self._set_sink_decoding(scheduler_output, batch_req_state)
+
         # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_reqs + 1, device=self.device, dtype=torch.int32
+            one_logit_cu = getattr(self.input_buffers, "one_logit_cu", None)
+            cu_num_logits = (
+                one_logit_cu[: num_reqs + 1]
+                if one_logit_cu is not None
+                else torch.arange(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
             )
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(
-                num_reqs, dtype=torch.int32, device=self.device
+            zero_local_pos = getattr(self.input_buffers, "zero_local_pos", None)
+            expanded_local_pos = (
+                zero_local_pos[:num_reqs]
+                if zero_local_pos is not None
+                else torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
             )
         else:
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
@@ -1541,20 +1814,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # at [query_end - num_logits, query_end). Fewer query rows than
             # that would silently select the preceding request's hidden states.
             assert (num_scheduled_tokens_np >= num_logits).all()
-            cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
-            cu_num_logits_np[0] = 0
-            np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            if adaptive_verification is not None or total_num_logits != num_tokens:
+                cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
+                cu_num_logits_np[0] = 0
+                np.cumsum(num_logits, out=cu_num_logits_np[1:])
+                if adaptive_verification is None:
+                    cu_num_logits = async_tensor_h2d(
+                        cu_num_logits_np, device=self.device
+                    )
 
-        # The general branch also serves a no-draft batch with k != 1, and
-        # compact_batch's budget is only primed when drafts are scheduled.
-        adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
+        self._cu_num_logits_np_exact = True
         if adaptive_verification is not None:
             # num_scheduled_tokens represents the draft budget evenly distributed across
             # all verification requests, `reallocate_drafts` will unevenly assign the
             # draft budget to requests on the GPU side only.
+            batch_budget = getattr(adaptive_verification, "_batch_budget", None)
+            num_drafts_total = int(num_draft_tokens_per_req.sum())
+            if batch_budget is not None and 0 < batch_budget[2] < num_drafts_total:
+                self._cu_num_logits_np_exact = False
             num_scheduled_tokens_np, cu_num_logits_np = (
                 adaptive_verification.compact_batch(
                     num_draft_tokens_per_req,
@@ -1566,26 +1845,75 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
-        query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
-        query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
-        # Pad for full CUDA graph mode.
-        # Some attention backends like FA3 require query_start_loc to be non-decreasing.
-        query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        if adaptive_verification is None:
+            query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+            # Pad for full CUDA graph mode.
+            # Some attention backends like FA3 require query_start_loc to be non-decreasing.
+            query_start_loc_np[num_reqs + 1 :] = num_tokens
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+            if (
+                num_draft_tokens_per_req is not None
+                and total_num_logits == num_tokens
+            ):
+                cu_num_logits_np = query_start_loc_np[: num_reqs + 1]
+                cu_num_logits = query_start_loc[: num_reqs + 1]
+        else:
+            query_start_loc_np = np.empty(num_reqs_padded + 1, dtype=np.int32)
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+            query_start_loc_np[num_reqs + 1 :] = num_tokens
+        _fused_expand = False
         if adaptive_verification is not None:
-            (
-                cu_num_logits,
-                query_start_loc,
-                total_num_draft_tokens,
-                num_admitted_draft_tokens,
-            ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
+            _realloc = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
+            if len(_realloc) == 5:
+                (
+                    cu_num_logits,
+                    query_start_loc,
+                    total_num_draft_tokens,
+                    expanded_idx_mapping,
+                    expanded_local_pos,
+                ) = _realloc
+                num_admitted_draft_tokens = getattr(
+                    adaptive_verification, "step_admitted_draft_tokens", None
+                )
+                _fused_expand = True
+            else:
+                (
+                    cu_num_logits,
+                    query_start_loc,
+                    total_num_draft_tokens,
+                    num_admitted_draft_tokens,
+                ) = _realloc
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
-        if num_draft_tokens_per_req is not None:
-            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
-                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
-            )
+        deferred_expand_max_len: int | None = None
+        if num_draft_tokens_per_req is not None and not _fused_expand:
+            if (
+                adaptive_verification is None
+                and self.pcp_manager is None
+                and self._batch_verifies_greedily(
+                    idx_mapping_np,
+                    num_reqs,
+                    total_num_draft_tokens,
+                    scheduler_output.has_structured_output_requests,
+                )
+            ):
+                expanded_idx_mapping = idx_mapping
+                expanded_local_pos = self.input_buffers.zero_local_pos[:num_reqs]
+                deferred_expand_max_len = self.decode_query_len
+            else:
+                expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+                    idx_mapping,
+                    total_num_logits,
+                    cu_num_logits,
+                    self.decode_query_len,
+                    out=(
+                        self.input_buffers.expanded_idx_mapping,
+                        self.input_buffers.expanded_local_pos,
+                    ),
+                )
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
@@ -1611,6 +1939,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
+        # Dead verification rows are marked inside the draft combine;
+        # sample() clamps committed tokens to live rows.
+        dead_rows = None
+        if adaptive_verification is not None and self.batch_sharder is None and hasattr(adaptive_verification, "dead_row_args"):
+            dead_rows = adaptive_verification.dead_row_args(
+                self.input_buffers.is_padding, num_reqs
+            )
+        self._dead_row_cut = dead_rows.cut if dead_rows is not None else None
+
+        if adaptive_verification is not None and hasattr(adaptive_verification, "step_steps"):
+            max_step_drafts = adaptive_verification.step_steps
+        elif num_draft_tokens_per_req is not None:
+            max_step_drafts = int(num_draft_tokens_per_req.max(initial=0))
+        else:
+            max_step_drafts = 0
+        num_draft_steps = getattr(self, "num_draft_steps", self.num_speculative_steps)
+        step_draft_steps = (
+            num_draft_steps
+            if 0 < num_draft_steps < self.req_states.draft_tokens.shape[-1]
+            and max_step_drafts <= num_draft_steps
+            else self.req_states.draft_tokens.shape[-1]
+        )
+        self._step_draft_steps = step_draft_steps
+
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
         logits_indices = combine_sampled_and_draft_tokens(
@@ -1620,10 +1972,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc,
             seq_lens,
             self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
+            self.req_states.draft_tokens[:, :step_draft_steps],
             cu_num_logits,
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
+            dead_rows=dead_rows,
+            out=self.input_buffers.logits_indices,
         )
 
         fast_prefill = None
@@ -1696,6 +2050,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+        if deferred_expand_max_len is not None:
+            input_batch._deferred_expand_max_len = deferred_expand_max_len
+        if (
+            adaptive_verification is None
+            and self.pcp_manager is None
+            and total_num_logits == num_tokens
+        ):
+            input_batch._logits_rows_contiguous = True
         return input_batch
 
     def prepare_attn(
@@ -1742,6 +2104,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if hasattr(self, "_spark_try_sample"):
+            spark_result = self._spark_try_sample(
+                hidden_states, input_batch, grammar_output
+            )
+            if spark_result is not None:
+                return spark_result
+        elif (
+            self.batch_sharder is None
+            and getattr(self, "_verifies_greedily", None) is not None
+            and self._verifies_greedily(input_batch, grammar_output)
+        ):
+            sample_hidden_states = (
+                hidden_states[: input_batch.logits_indices.shape[0]]
+                if getattr(input_batch, "_logits_rows_contiguous", False)
+                else hidden_states[input_batch.logits_indices]
+            )
+            output = self._verify_greedily(
+                sample_hidden_states,
+                input_batch,
+                self._sink_flags(input_batch)
+                if getattr(self, "sink", None) is not None
+                else None,
+            )
+            assert output.num_sampled is not None and output.num_rejected is not None
+            return output, output.num_sampled, output.num_rejected
+        if hasattr(input_batch, "ensure_expanded_idx_mapping"):
+            input_batch.ensure_expanded_idx_mapping(self.input_buffers)
+        sink_flags = None
+        if getattr(self, "sink", None) is not None and input_batch.num_reqs > 0:
+            sink_flags = self._sink_flags(input_batch)
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1762,10 +2154,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            sample_hidden_states = (
+                hidden_states[: input_batch.logits_indices.shape[0]]
+                if getattr(input_batch, "_logits_rows_contiguous", False)
+                else hidden_states[input_batch.logits_indices]
+            )
+            if hasattr(self, "model_state"):
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            else:
+                logits = self.model.compute_logits(sample_hidden_states)
 
-        if self.masked_token_ids is not None:
+        if getattr(self, "masked_token_ids", None) is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
         # A diffusion prefill has no logit rows even when a bitmask row
@@ -1778,6 +2177,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch,
                 grammar_output.structured_output_request_ids,
                 grammar_output.grammar_bitmask,
+                getattr(grammar_output, "num_invalid_spec_tokens", None),
             )
 
         sampler_output: SamplerOutput | None
@@ -1792,12 +2192,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            rs_kwargs: dict[str, Any] = {}
+            if getattr(self, "_use_spark_tilelang", False):
+                rs_kwargs["dead_row_cut"] = (
+                    getattr(self, "_dead_row_cut", None)
+                    if shard_metadata is None
+                    else None
+                )
+                if sink_flags is not None:
+                    rs_kwargs["sink_flags"] = sink_flags
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                **rs_kwargs,
             )
+        if sink_flags is not None and sampler_output is not None:
+            self._apply_sink(sampler_output, input_batch, sink_flags)
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1872,6 +2284,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        profile_all_kv_cache_groups: bool = False,
+        real_dummy_rows: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
@@ -1881,12 +2295,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
-            if self.encoder_cache is not None:
+            if getattr(self, "encoder_cache", None) is not None:
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
             self.block_tables.apply_staged_writes()
-            if self.aux_output_connector is not None:
+            if getattr(self, "aux_output_connector", None) is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
                     scheduler_output.aux_output_connector_metadata
@@ -1901,13 +2315,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
-        max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
+        raw_max_query_len = max(scheduler_output.num_scheduled_tokens.values())
+        max_query_len: int | None = raw_max_query_len
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
-            if not batch_req_state.decode_graph_eligible:
+            if not getattr(batch_req_state, "decode_graph_eligible", True):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
@@ -1930,6 +2345,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        can_use_single_prefill_graph = (
+            not dummy_run
+            and self.cudagraph_manager is not None
+            and getattr(self.cudagraph_manager, "use_breakable_cg", False) is True
+            and self.model_state.can_use_single_request_prefill_graph(
+                num_reqs, num_toks, scheduler_output.num_scheduled_tokens
+            )
+            is True
+        )
+        if can_use_single_prefill_graph:
+            max_query_len = raw_max_query_len
+        max_cudagraph_query_len = getattr(
+            self.model_state, "max_cudagraph_query_len", None
+        )
+        exceeds_cudagraph_query_len = (
+            not dummy_run
+            and isinstance(max_cudagraph_query_len, int)
+            and (
+                raw_max_query_len > max_cudagraph_query_len
+                or self.model_state.compacts_short_queries(batch_req_state)
+            )
+            and not can_use_single_prefill_graph
+        )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1938,13 +2377,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or exceeds_cudagraph_query_len,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
-            uniform_decode=uniform_tok_count == self.decode_query_len,
+            uniform_decode=uniform_tok_count
+            == getattr(self, "uniform_decode_query_len", self.decode_query_len),
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
@@ -1963,6 +2403,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            set_consumed = getattr(
+                self.draft_tokens_handler, "set_consumed_draft_tokens", None
+            )
+            if callable(set_consumed):
+                set_consumed(input_batch, self.req_states.draft_tokens)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -1988,11 +2433,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request
             # fits a block-table row (bounded by max_num_reqs).
-            needed_num_reqs = max(
-                batch_desc.num_reqs or num_reqs,
-                cdiv(batch_desc.num_tokens, self.max_model_len),
+            padded_num_reqs = min(
+                max(
+                    batch_desc.num_reqs or num_reqs,
+                    cdiv(batch_desc.num_tokens, self.max_model_len),
+                ),
+                self.max_num_reqs,
             )
-            dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
+            max_q = batch_desc.max_query_len or batch_desc.num_tokens
+            dummy_num_reqs = (
+                num_reqs
+                if not is_profile
+                and self.pcp_manager is None
+                and 0 < num_reqs <= padded_num_reqs
+                and num_reqs * max_q >= batch_desc.num_tokens
+                else padded_num_reqs
+            )
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
                 batch_desc.num_tokens,
@@ -2001,6 +2457,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
+                num_reqs_after_padding=padded_num_reqs,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
@@ -2032,6 +2489,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.max_model_len,
                         input_block_tables=block_tables,
                     )
+                elif profile_all_kv_cache_groups:
+                    assert block_tables is not None
+                    assign_dummy_blocks(
+                        self.block_tables,
+                        block_tables,
+                        input_batch.num_reqs,
+                        input_batch.max_query_len
+                        or int(input_batch.num_scheduled_tokens.max()),
+                        self.kv_cache_config.num_blocks,
+                    )
+                if real_dummy_rows:
+                    assert block_tables is not None
+                    slot_mappings = self._real_dummy_rows(
+                        input_batch, block_tables, context_len
+                    )
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers
@@ -2062,33 +2534,63 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
-            assert slot_mappings is not None
-            slot_mappings_by_layer = build_slot_mappings_by_layer(
-                slot_mappings, self.kv_cache_config
-            )
-            assert block_tables is not None
-            attn_groups = self.attn_groups
-            if dummy_run and is_profile and not valid_dummy_state_slots:
-                # Mamba layers take a cheap warmup path with no metadata;
-                # attention metadata is still built so those kernels tune.
-                # valid_dummy_state_slots runs the real Mamba kernels on distinct
-                # state slots; the caller must restore that state afterwards.
-                attn_groups = [
-                    [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
-                    for groups in attn_groups
-                ]
-            attn_metadata = self.model_state.prepare_attn(
-                input_batch,
-                batch_desc.cg_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                self.kv_cache_config,
-                # FULL replay reads capture-time metadata buffers. Re-stage them
-                # from the zeroed dummy block tables instead of retaining state
-                # indices from the previous real batch.
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
-            )
+            if (
+                not dummy_run
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and self.cudagraph_manager is not None
+                and getattr(
+                    self.cudagraph_manager, "captures_full_attn_metadata", False
+                )
+                and self.kv_connector is NO_OP_KV_CONNECTOR
+                and (
+                    self.speculator is None
+                    or not getattr(
+                        self.speculator, "uses_target_attn_metadata", True
+                    )
+                )
+            ):
+                stage_full_cg = getattr(
+                    self.model_state, "stage_full_cudagraph_attn", None
+                )
+                if callable(stage_full_cg):
+                    stage_full_cg(input_batch)
+            else:
+                assert slot_mappings is not None
+                slot_mappings_by_layer = build_slot_mappings_by_layer(
+                    slot_mappings, self.kv_cache_config
+                )
+                assert block_tables is not None
+                attn_groups = self.attn_groups
+                if (
+                    dummy_run
+                    and is_profile
+                    and not valid_dummy_state_slots
+                    and not profile_all_kv_cache_groups
+                ):
+                    # Mamba layers take a cheap warmup path with no metadata;
+                    # attention metadata is still built so those kernels tune.
+                    # valid_dummy_state_slots runs the real Mamba kernels on distinct
+                    # state slots; the caller must restore that state afterwards.
+                    attn_groups = [
+                        [
+                            g
+                            for g in groups
+                            if not isinstance(g.kv_cache_spec, MambaSpec)
+                        ]
+                        for groups in attn_groups
+                    ]
+                attn_metadata = self.model_state.prepare_attn(
+                    input_batch,
+                    batch_desc.cg_mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    self.kv_cache_config,
+                    # FULL replay reads capture-time metadata buffers. Re-stage them
+                    # from the zeroed dummy block tables instead of retaining state
+                    # indices from the previous real batch.
+                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                )
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
@@ -2163,6 +2665,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
+        if not dummy_run:
+            self._last_batch_cg_mode = batch_desc.cg_mode
+            max_cg_tokens = (
+                getattr(self.compilation_config, "max_cudagraph_capture_size", None)
+                or 0
+            )
+            has_prefill = (
+                batch_req_state.has_prefill
+                if batch_req_state is not None
+                else (
+                    max_query_len is not None
+                    and max_query_len > self.decode_query_len
+                )
+            )
+            if batch_desc.cg_mode == CUDAGraphMode.NONE and (
+                (
+                    has_prefill
+                    and input_batch.num_tokens_after_padding > max_cg_tokens
+                )
+                or bool(scheduler_output.scheduled_encoder_inputs)
+            ):
+                self._pending_post_prefill_cache_flush = True
+
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
@@ -2182,6 +2707,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
+                num_reqs=(
+                    batch_desc.num_reqs
+                    if batch_desc.num_tokens
+                    == self.model_state.single_request_prefill_cudagraph_tokens
+                    else None
+                ),
                 num_active_loras=batch_desc.num_active_loras,
             )
 
@@ -2194,6 +2725,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and dp_sync_state.num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,
                 ubatch_slices=ubatch_slices,
+                moe_prefill_metadata=self._build_moe_prefill_metadata(input_batch),
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
@@ -2269,9 +2801,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
-            return self.pp_handler.send_positions(
+            relayed = self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
+            if (
+                not dummy_run
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and getattr(self, "_pending_post_prefill_cache_flush", False)
+            ):
+                self._pending_post_prefill_cache_flush = False
+                from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+                reclaim_uma_memory(getattr(self, "device", None), synchronize=False)
+            return relayed
+        if self.layer_progress is not None and not dummy_run:
+            return self.layer_progress.reply()
         return None
 
     @torch.inference_mode()
@@ -2423,11 +2967,67 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        draft_tokens_for_next_step: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
-                self.speculator.prepare_propose(
-                    input_batch, num_sampled, num_rejected, self.sampler
+                if hasattr(self.speculator, "_dspark_use_acceptance_estimator"):
+                    observed_rejected = num_rejected
+                    if getattr(sampler_output, "sink", None) is not None:
+                        from spark_ds41.sampling.sink import SinkOutcome
+
+                        observed_rejected = observed_rejected.masked_fill(
+                            sampler_output.sink.events[:, 0] == SinkOutcome.REJECTED,
+                            0,
+                        )
+                    self.speculator.prepare_propose(
+                        input_batch,
+                        num_sampled,
+                        observed_rejected,
+                        self.sampler,
+                        dead_row_cut=getattr(self, "_dead_row_cut", None),
+                        copy_int_state=(
+                            self.copy_drafter.int_state
+                            if self.copy_drafter is not None
+                            else None
+                        ),
+                    )
+                else:
+                    self.speculator.prepare_propose(
+                        input_batch,
+                        num_sampled,
+                        num_rejected,
+                        self.sampler,
+                    )
+            if self.copy_drafter is not None and num_spec_tokens > 0:
+                match_idx_mapping = None
+                if input_batch.has_prefill:
+                    incomplete_prefill_np = (
+                        input_batch.num_computed_prefill_tokens_np
+                        + input_batch.num_scheduled_tokens
+                        < input_batch.prefill_len_np
+                    )
+                    if incomplete_prefill_np.any():
+                        match_idx_mapping = async_tensor_h2d(
+                            np.where(
+                                incomplete_prefill_np, -1, input_batch.idx_mapping_np
+                            ),
+                            dtype=input_batch.idx_mapping.dtype,
+                            device=self.device,
+                        )
+                verified = num_verified_tokens_per_req
+                self.copy_drafter.prepare_alloc(
+                    input_batch.idx_mapping,
+                    num_sampled,
+                    verified,
+                    getattr(self, "_dead_row_cut", None) if verified is not None else None,
+                    match_idx_mapping=match_idx_mapping,
+                )
+                self.copy_drafter.attach_async_output(
+                    async_output,
+                    input_batch.num_reqs,
+                    self.output_copy_stream,
+                    self.main_stream,
                 )
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
@@ -2445,7 +3045,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
-                    num_speculative_tokens=num_spec_tokens,
+                    num_speculative_tokens=min(num_spec_tokens, self.num_draft_steps),
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
@@ -2453,28 +3053,94 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
-            if num_spec_tokens < self.num_speculative_steps:
-                draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            if self.adaptive_verification is not None:
-                self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+            if getattr(self, "_use_spark_tilelang", False) and (
+                num_spec_tokens < draft_tokens.shape[1]
+            ):
+                draft_tokens = draft_tokens[:, :num_spec_tokens]
+            confidences = self.speculator.draft_token_confidence_probs
+            planned_confidences = None
+            if self.copy_drafter is not None and num_spec_tokens > 0:
+                draft_tokens, confidences, planned_confidences = (
+                    self.copy_drafter.propose(
+                        input_batch.idx_mapping, draft_tokens, confidences
+                    )
                 )
+            num_draft_cols = draft_tokens.shape[1]
+            if not getattr(self, "_use_spark_tilelang", False) and (
+                num_spec_tokens < num_draft_cols
+            ):
+                draft_tokens[:, num_spec_tokens:] = -1
+            if getattr(self, "_use_spark_tilelang", False):
+                if num_draft_cols > 0:
+                    from spark_ds41.sampling import tilelang_inputs
+
+                    if self.draft_tokens_handler.track_consumed_drafts:
+                        tilelang_inputs.scatter_rows(
+                            input_batch.idx_mapping,
+                            draft_tokens,
+                            self.req_states.draft_tokens,
+                            gather=False,
+                        )
+                        draft_tokens_for_next_step = draft_tokens
+                    else:
+                        draft_tokens_for_next_step = tilelang_inputs.scatter_rows(
+                            input_batch.idx_mapping,
+                            draft_tokens,
+                            self.req_states.draft_tokens,
+                            gather=True,
+                        )
+                else:
+                    draft_tokens_for_next_step = draft_tokens
+            elif num_draft_cols > 0:
+                self.req_states.draft_tokens[
+                    input_batch.idx_mapping, :num_draft_cols
+                ] = draft_tokens
+            if self.adaptive_verification is not None and num_spec_tokens > 0:
+                if planned_confidences is not None:
+                    self.adaptive_verification.record_confidences(
+                        confidences, input_batch, planned=planned_confidences
+                    )
+                else:
+                    self.adaptive_verification.record_confidences(
+                        confidences, input_batch
+                    )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            next_drafts = (
+                draft_tokens_for_next_step
+                if draft_tokens_for_next_step is not None
+                else self.req_states.draft_tokens[input_batch.idx_mapping]
+            )
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
+                input_batch, next_drafts[:, :num_spec_tokens]
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
-                self.pp_handler.broadcast_drafts(draft_tokens)
+                pp_drafts = (
+                    self.req_states.draft_tokens[input_batch.idx_mapping]
+                    if draft_tokens_for_next_step is not None
+                    and next_drafts.shape[1] != self.req_states.draft_tokens.shape[1]
+                    else next_drafts
+                )
+                self.pp_handler.broadcast_drafts(pp_drafts)
+
+        if self.sink is not None:
+            self.sink.log_counts(get_tensor_model_parallel_rank())
 
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+
+        if (
+            getattr(self, "_pending_post_prefill_cache_flush", False)
+            and getattr(self, "_last_batch_cg_mode", None) == CUDAGraphMode.FULL
+        ):
+            self._pending_post_prefill_cache_flush = False
+            from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+            reclaim_uma_memory(getattr(self, "device", None), synchronize=False)
 
         return async_output
 
@@ -2487,9 +3153,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
+        if getattr(self, "_use_spark_tilelang", False):
+            if self.adaptive_verification is not None and hasattr(
+                self.adaptive_verification, "get_verified_draft_counts"
+            ):
+                return None, self.adaptive_verification.get_verified_draft_counts(
+                    input_batch.num_reqs, getattr(self, "_dead_row_cut", None)
+                )
+            return None, None
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
+        if self.adaptive_verification is not None and hasattr(
+            self.adaptive_verification, "get_verified_draft_counts"
+        ):
+            num_verified = self.adaptive_verification.get_verified_draft_counts(
+                input_batch.num_reqs, getattr(self, "_dead_row_cut", None)
+            )
+            return num_drafted, num_verified
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
