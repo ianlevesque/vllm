@@ -2671,9 +2671,25 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                 model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = None
 
-            assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
             assert self.pp_handler is not None
+            _pp_p2p = getattr(self, "_pp_p2p", None)
+            if not dummy_run and intermediate_tensors is None and _pp_p2p is not None:
+                num_tokens = input_batch.num_tokens
+                pp_group = get_pp_group()
+                src = (pp_group.rank_in_group - 1) % pp_group.world_size
+                rx_tensors = {
+                    k: v[:num_tokens]
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
+                keys = [
+                    k for k in sorted(rx_tensors.keys()) if rx_tensors[k].numel() > 0
+                ]
+                if keys:
+                    _pp_p2p.recv_tensor_dict_fixed(rx_tensors, keys, src=src)
+                intermediate_tensors = IntermediateTensors(rx_tensors)
+            elif not dummy_run:
+                assert intermediate_tensors is not None
             model_inputs["intermediate_tensors"] = (
                 self.pp_handler.prepare_intermediate_tensors(
                     self.intermediate_tensors,

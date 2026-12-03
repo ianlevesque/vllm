@@ -692,7 +692,7 @@ class Worker(SparkWorkerMixin, WorkerBase):
                 format_gib(self.requested_memory),
             )
 
-        if self._pp_transport is None:
+        if self._pp_transport is None and getattr(self, "_pp_p2p", None) is None:
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
@@ -1721,8 +1721,19 @@ class Worker(SparkWorkerMixin, WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
-        assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        if _sparknet_pp_p2p is not None:
+            pp_group = get_pp_group()
+            dst = (pp_group.rank_in_group + 1) % pp_group.world_size
+            keys = [
+                k
+                for k in sorted(output.tensors.keys())
+                if output.tensors[k].numel() > 0
+            ]
+            if keys:
+                _sparknet_pp_p2p.send_tensor_dict_fixed(output.tensors, keys, dst=dst)
+        else:
+            assert self._pp_transport is not None
+            self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
