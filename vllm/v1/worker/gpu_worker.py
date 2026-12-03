@@ -721,7 +721,11 @@ class Worker(SparkWorkerMixin, WorkerBase):
         if persistent is not None:
             self._pp_recv_specs = row_specs(persistent.tensors)
 
-        if envs.VLLM_PP_TRANSPORT != "nccl" and self._pp_transport is None:
+        if (
+            envs.VLLM_PP_TRANSPORT != "nccl"
+            and self._pp_transport is None
+            and getattr(self, "_pp_p2p", None) is None
+        ):
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
@@ -1701,7 +1705,12 @@ class Worker(SparkWorkerMixin, WorkerBase):
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         _sparknet_pp_p2p = getattr(self, "_pp_p2p", None)
-        if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
+        if (
+            forward_pass
+            and self._pp_transport
+            and not get_pp_group().is_first_rank
+            and _sparknet_pp_p2p is None
+        ):
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif (
             forward_pass
@@ -1746,7 +1755,18 @@ class Worker(SparkWorkerMixin, WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
-        if self._pp_transport is not None:
+        if _sparknet_pp_p2p is not None:
+            pp_group = get_pp_group()
+            dst = (pp_group.rank_in_group + 1) % pp_group.world_size
+            keys = [
+                k
+                for k in sorted(output.tensors.keys())
+                if output.tensors[k].numel() > 0
+            ]
+            if keys:
+                _sparknet_pp_p2p.send_tensor_dict_fixed(output.tensors, keys, dst=dst)
+            self._pp_send_work = []
+        elif self._pp_transport is not None:
             self._pp_transport.send(output.tensors, get_pp_group())
         else:
             # Non-blocking send of the intermediate tensors. The metadata handle

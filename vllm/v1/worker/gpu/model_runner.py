@@ -2642,9 +2642,27 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
 
             # Prepare the intermediate tensors. CUDA graph padding can differ
             # between pipeline stages, so copy only the unpadded tokens.
-            assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            if not dummy_run:
+            _pp_p2p = getattr(self, "_pp_p2p", None)
+            if not dummy_run and intermediate_tensors is None and _pp_p2p is not None:
+                num_tokens = input_batch.num_tokens
+                pp_group = get_pp_group()
+                src = (pp_group.rank_in_group - 1) % pp_group.world_size
+                rx_tensors = {
+                    k: v[:num_tokens]
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
+                keys = [
+                    k for k in sorted(rx_tensors.keys()) if rx_tensors[k].numel() > 0
+                ]
+                if keys:
+                    _pp_p2p.recv_tensor_dict_fixed(rx_tensors, keys, src=src)
+                assert self.pp_handler is not None
+                self.pp_handler.receive_positions(
+                    self.intermediate_tensors, model_inputs["positions"], num_tokens
+                )
+            elif not dummy_run:
+                assert intermediate_tensors is not None
                 num_tokens = input_batch.num_tokens
                 received = intermediate_tensors.tensors
                 for k, v in self.intermediate_tensors.tensors.items():
