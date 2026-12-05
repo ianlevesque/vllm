@@ -1684,7 +1684,10 @@ class Worker(SparkWorkerMixin, WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        with _collective_cause(getattr(self, "_roce_failure", lambda: None)):
+        with _collective_cause(
+            getattr(self, "_roce_failure", lambda: None),
+            busy_mode=getattr(self, "_roce_step_busy_mode_value", "spin"),
+        ):
             output = self.model_runner.sample_tokens(grammar_output)
         roce_guarded = getattr(self, "_roce_guarded", None)
         return roce_guarded(output) if roce_guarded is not None else output
@@ -1733,50 +1736,58 @@ class Worker(SparkWorkerMixin, WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        with (
-            self.annotate_profile(scheduler_output),
-            _collective_cause(getattr(self, "_roce_failure", lambda: None)),
-        ):
-            output = self.model_runner.execute_model(
-                scheduler_output, intermediate_tensors
-            )
-            if self.model_runner.is_pooling_model and output is None:
-                output = self.model_runner.pool()
-            if isinstance(
-                output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
-            ):
-                roce_guarded = getattr(self, "_roce_guarded", None)
-                return roce_guarded(output) if roce_guarded is not None else output
-
-        assert isinstance(output, IntermediateTensors)
-        parallel_config = self.vllm_config.parallel_config
-        assert (
-            parallel_config.distributed_executor_backend != "external_launcher"
-            and not get_pp_group().is_last_rank
+        _mode_fn = getattr(self, "_roce_step_busy_mode", None)
+        _roce_busy_mode = (
+            _mode_fn(scheduler_output) if _mode_fn is not None else "spin"
         )
+        self._roce_step_busy_mode_value = _roce_busy_mode
+        with _collective_cause(
+            getattr(self, "_roce_failure", lambda: None),
+            busy_mode=_roce_busy_mode,
+        ):
+            with self.annotate_profile(scheduler_output):
+                output = self.model_runner.execute_model(
+                    scheduler_output, intermediate_tensors
+                )
+                if self.model_runner.is_pooling_model and output is None:
+                    output = self.model_runner.pool()
+                if isinstance(
+                    output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
+                ):
+                    roce_guarded = getattr(self, "_roce_guarded", None)
+                    return roce_guarded(output) if roce_guarded is not None else output
 
-        if _sparknet_pp_p2p is not None:
-            pp_group = get_pp_group()
-            dst = (pp_group.rank_in_group + 1) % pp_group.world_size
-            keys = [
-                k
-                for k in sorted(output.tensors.keys())
-                if output.tensors[k].numel() > 0
-            ]
-            if keys:
-                _sparknet_pp_p2p.send_tensor_dict_fixed(output.tensors, keys, dst=dst)
-            self._pp_send_work = []
-        elif self._pp_transport is not None:
-            self._pp_transport.send(output.tensors, get_pp_group())
-        else:
-            # Non-blocking send of the intermediate tensors. The metadata handle
-            # is reaped lazily by the GroupCoordinator; the device handles are
-            # waited at the top of the next step.
-            handles = get_pp_group().isend_tensor_dict(
-                output.tensors,
-                all_gather_group=get_tp_group(),
+            assert isinstance(output, IntermediateTensors)
+            parallel_config = self.vllm_config.parallel_config
+            assert (
+                parallel_config.distributed_executor_backend != "external_launcher"
+                and not get_pp_group().is_last_rank
             )
-            self._pp_send_work = handles[1:]
+
+            if _sparknet_pp_p2p is not None:
+                pp_group = get_pp_group()
+                dst = (pp_group.rank_in_group + 1) % pp_group.world_size
+                keys = [
+                    k
+                    for k in sorted(output.tensors.keys())
+                    if output.tensors[k].numel() > 0
+                ]
+                if keys:
+                    _sparknet_pp_p2p.send_tensor_dict_fixed(
+                        output.tensors, keys, dst=dst
+                    )
+                self._pp_send_work = []
+            elif self._pp_transport is not None:
+                self._pp_transport.send(output.tensors, get_pp_group())
+            else:
+                # Non-blocking send of the intermediate tensors. The metadata handle
+                # is reaped lazily by the GroupCoordinator; the device handles are
+                # waited at the top of the next step.
+                handles = get_pp_group().isend_tensor_dict(
+                    output.tensors,
+                    all_gather_group=get_tp_group(),
+                )
+                self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
