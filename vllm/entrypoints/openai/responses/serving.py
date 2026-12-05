@@ -351,10 +351,31 @@ class OpenAIServingResponses(GenerateBaseServing):
         lora_request = self._maybe_get_adapters(request)
         model_name = self._served_model_name(request, lora_request)
 
-        render_result = await self._render_resolved_response_inputs(
-            request,
-            prev_response,
+        _ec = getattr(self.engine_client, "engine_core", None)
+        _op = getattr(self.engine_client, "output_processor", None)
+        _burst_tracked = (
+            _ec is not None
+            and hasattr(_ec, "begin_idle_burst_render")
+            and _op is not None
+            and (
+                not _op.has_unfinished_requests()
+                or (
+                    hasattr(_ec, "is_idle_burst_open")
+                    and _ec.is_idle_burst_open()
+                )
+            )
+            and _ec.begin_idle_burst_render()
         )
+        _will_submit = False
+        try:
+            render_result = await self._render_resolved_response_inputs(
+                request,
+                prev_response,
+            )
+            _will_submit = not isinstance(render_result, ErrorResponse)
+        finally:
+            if _burst_tracked:
+                _ec.end_idle_burst_render(will_submit=_will_submit)
         if isinstance(render_result, ErrorResponse):
             return render_result
         messages = render_result.messages

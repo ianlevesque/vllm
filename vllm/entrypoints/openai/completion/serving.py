@@ -229,7 +229,28 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 "Streaming is not currently supported with beam search"
             )
 
-        result = await self.render_completion_request(request)
+        _ec = getattr(self.engine_client, "engine_core", None)
+        _op = getattr(self.engine_client, "output_processor", None)
+        _burst_tracked = (
+            _ec is not None
+            and hasattr(_ec, "begin_idle_burst_render")
+            and _op is not None
+            and (
+                not _op.has_unfinished_requests()
+                or (
+                    hasattr(_ec, "is_idle_burst_open")
+                    and _ec.is_idle_burst_open()
+                )
+            )
+            and _ec.begin_idle_burst_render()
+        )
+        _will_submit = False
+        try:
+            result = await self.render_completion_request(request)
+            _will_submit = not isinstance(result, ErrorResponse)
+        finally:
+            if _burst_tracked:
+                _ec.end_idle_burst_render(will_submit=_will_submit)
         if isinstance(result, ErrorResponse):
             return result
 
