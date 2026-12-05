@@ -866,12 +866,25 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
 
         copy_rows_left = self._spark_compute_copy_rows_left()
 
+        pp_decode_budget: int | None = None
+        scheduled_decode_running = 0
+        if self.use_pp and self.scheduler_config.async_scheduling:
+            decode_running = sum(
+                1
+                for r in self.running
+                if not r.is_prefill_chunk and not self._needs_no_more_steps(r)
+            )
+            if decode_running > 1:
+                pp_size = self.parallel_config.pipeline_parallel_size
+                pp_decode_budget = (decode_running + pp_size - 1) // pp_size
+
         def _schedule_running_requests(allow_preemption: bool = True) -> None:
             nonlocal token_budget, input_budget, draft_input_budget
             nonlocal encoder_compute_budget
             nonlocal num_scheduled_encoder_inputs, drafts_needed, prefill_scheduled
             nonlocal has_sync_kv_loads, copy_rows_left
             nonlocal _spark_prefill_tokens_scheduled, _spark_step_prefill_token_cap
+            nonlocal scheduled_decode_running
             req_index = 0
             while req_index < len(self.running) and token_budget > 0:
                 request = self.running[req_index]
@@ -894,6 +907,17 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                 if self.current_step < request.next_decode_eligible_step:
                     # PP+async: enforce `pp_size` steps between same-req decodes
                     # to match worker-side sampled-tokens broadcast slot ring cadence.
+                    req_index += 1
+                    continue
+
+                if (
+                    pp_decode_budget is not None
+                    and not request.is_prefill_chunk
+                    and scheduled_decode_running >= pp_decode_budget
+                ):
+                    # PP+async: balance eligible decodes across pp_size
+                    # microbatch slots so concurrent requests don't lockstep
+                    # into a single batch with empty bubble steps.
                     req_index += 1
                     continue
 
@@ -1101,6 +1125,8 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                             if preempted_req in scheduled_running_reqs:
                                 preempted_req_id = preempted_req.request_id
                                 scheduled_running_reqs.remove(preempted_req)
+                                if not preempted_req.is_prefill_chunk:
+                                    scheduled_decode_running -= 1
                                 restored = num_scheduled_tokens.pop(preempted_req_id)
                                 token_budget += restored
                                 input_budget += restored + draft_slots
@@ -1152,6 +1178,8 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
                 prefill_scheduled |= request.is_prefill_chunk
                 if request.is_prefill_chunk:
                     _spark_prefill_tokens_scheduled += num_new_tokens
+                else:
+                    scheduled_decode_running += 1
                 request_id = request.request_id
                 req_to_new_blocks[request_id] = new_blocks
                 num_scheduled_tokens[request_id] = num_new_tokens
