@@ -2024,6 +2024,9 @@ class EngineCoreProc(EngineCore):
             self._handle_client_request(*self._deferred_inputs.popleft())
 
         waited = False
+        woke_from_idle = not self.has_work()
+        idle_admitted = 0
+        idle_expected_burst = 0
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
@@ -2038,6 +2041,11 @@ class EngineCoreProc(EngineCore):
             try:
                 with get_watch_dog().disable():
                     req = self.input_queue.get(block=block)
+                if req[0] == EngineCoreRequestType.ADD:
+                    idle_admitted += 1
+                    bs = int(getattr(req[1], "idle_burst_size", 0) or 0)
+                    if bs > idle_expected_burst:
+                        idle_expected_burst = bs
                 self._handle_client_request(*req)
             except queue.Empty:
                 break
@@ -2048,13 +2056,38 @@ class EngineCoreProc(EngineCore):
             logger.debug("EngineCore loop active.")
 
         # Handle any more client requests.
-        self._admit_arrivals()
+        self._last_admitted_burst_size = 0
+        idle_admitted += self._admit_arrivals()
+        arr_bs = int(getattr(self, "_last_admitted_burst_size", 0) or 0)
+        if arr_bs > idle_expected_burst:
+            idle_expected_burst = arr_bs
+        if woke_from_idle and idle_admitted >= 1:
+            from spark_ds41.scheduler.burst import drain_idle_burst_queue
 
-    def _admit_arrivals(self) -> None:
+            drain_idle_burst_queue(
+                self.input_queue,
+                self._handle_client_request,
+                self._admit_arrivals,
+                self.is_running,
+                woke_from_idle=woke_from_idle,
+                idle_admitted=idle_admitted,
+                expected_burst_size=idle_expected_burst,
+            )
+
+    def _admit_arrivals(self) -> int:
         """Handle every client request that has arrived, without blocking."""
+        admitted = 0
+        max_burst = 0
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
+            if req[0] == EngineCoreRequestType.ADD:
+                admitted += 1
+                bs = int(getattr(req[1], "idle_burst_size", 0) or 0)
+                if bs > max_burst:
+                    max_burst = bs
             self._handle_client_request(*req)
+        self._last_admitted_burst_size = max_burst
+        return admitted
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()

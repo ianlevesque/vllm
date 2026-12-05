@@ -1396,8 +1396,38 @@ class AsyncMPClient(MPClient):
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")
 
+    def _get_idle_burst_coalescer(self):
+        coalescer = getattr(self, "_idle_burst_coalescer", None)
+        if coalescer is None:
+            from spark_ds41.scheduler.burst import IdleBurstCoalescer
+
+            coalescer = IdleBurstCoalescer()
+            self._idle_burst_coalescer = coalescer
+        return coalescer
+
+    def is_idle_burst_open(self) -> bool:
+        coalescer = getattr(self, "_idle_burst_coalescer", None)
+        return bool(coalescer is not None and coalescer.is_open)
+
+    def begin_idle_burst_render(self) -> bool:
+        return self._get_idle_burst_coalescer().begin_render()
+
+    def end_idle_burst_render(self, *, will_submit: bool = True) -> None:
+        coalescer = getattr(self, "_idle_burst_coalescer", None)
+        if coalescer is not None:
+            coalescer.end_render(will_submit=will_submit)
+
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
+        coalescer = getattr(self, "_idle_burst_coalescer", None)
+        if coalescer is not None and await coalescer.submit(
+            request,
+            lambda req: self._send_input(
+                EngineCoreRequestType.ADD, _with_packed_prompt(req)
+            ),
+            self._ensure_output_queue_task,
+        ):
+            return
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
