@@ -210,6 +210,14 @@ def load() -> ctypes.CDLL:
         lib.roce_host_busy_exit.argtypes = []
         lib.roce_get_host_busy.restype = ctypes.c_int
         lib.roce_get_host_busy.argtypes = []
+        lib.roce_host_poll_busy_enter.restype = None
+        lib.roce_host_poll_busy_enter.argtypes = []
+        lib.roce_host_poll_busy_exit.restype = None
+        lib.roce_host_poll_busy_exit.argtypes = []
+        lib.roce_host_poll_busy_exit_cb.restype = None
+        lib.roce_host_poll_busy_exit_cb.argtypes = [ctypes.c_void_p]
+        lib.roce_get_host_poll_busy.restype = ctypes.c_int
+        lib.roce_get_host_poll_busy.argtypes = []
         if lib.roce_abi_version() != 10:
             raise RuntimeError("unexpected one-shot proxy ABI version")
         if lib.roce_p2p_abi_version() != 1:
