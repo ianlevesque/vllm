@@ -1262,6 +1262,13 @@ class AnthropicServingMessages(OpenAIServingChat):
                 if isinstance(origin_chunk, ErrorResponse):
                     raise _StreamError(origin_chunk.error)
                 if first_item:
+                    start_usage = origin_chunk.usage
+                    if (
+                        self.enable_prompt_tokens_details
+                        and start_usage is not None
+                        and start_usage.prompt_tokens_details is None
+                    ):
+                        start_usage = None
                     chunk = AnthropicStreamEvent(
                         type="message_start",
                         message=AnthropicMessagesResponse(
@@ -1277,7 +1284,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                             model=origin_chunk.model,
                             stop_reason=None,
                             stop_sequence=None,
-                            usage=_build_anthropic_usage(origin_chunk.usage),
+                            usage=_build_anthropic_usage(start_usage),
                         ),
                     )
                     first_item = False
