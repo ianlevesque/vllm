@@ -114,6 +114,90 @@ class StepTimingCollector:
             self._step = None
 
 
+class AsyncOutputSlot:
+    """Persistent blocking copy event and pinned host byte slabs for one
+    in-flight AsyncOutput, eliminating per-step cuEventCreateWithFlags and
+    CachingHostAllocator traffic on steady-state decode steps."""
+
+    __slots__ = (
+        "copy_event",
+        "_sampled_bytes",
+        "_num_sampled_bytes",
+        "_sink_events_bytes",
+        "_num_drafted_bytes",
+        "_num_verified_bytes",
+    )
+
+    def __init__(self, max_num_reqs: int, max_sampled_cols: int = 24) -> None:
+        cap_reqs = max(1, int(max_num_reqs))
+        cap_cols = max(8, int(max_sampled_cols))
+        self.copy_event = torch.Event(blocking=True)
+        self._sampled_bytes = torch.empty(
+            (cap_reqs * cap_cols * 8,), dtype=torch.uint8, pin_memory=True
+        )
+        self._num_sampled_bytes = torch.empty(
+            (cap_reqs * 8,), dtype=torch.uint8, pin_memory=True
+        )
+        self._sink_events_bytes = torch.empty(
+            (cap_reqs * 8 * 8,), dtype=torch.uint8, pin_memory=True
+        )
+        self._num_drafted_bytes = torch.empty(
+            (cap_reqs * 8,), dtype=torch.uint8, pin_memory=True
+        )
+        self._num_verified_bytes = torch.empty(
+            (cap_reqs * 8,), dtype=torch.uint8, pin_memory=True
+        )
+
+    @staticmethod
+    def _copy(buf: torch.Tensor, src: torch.Tensor) -> np.ndarray:
+        nbytes = src.numel() * src.element_size()
+        if src.is_cuda and src.is_contiguous() and nbytes <= buf.numel():
+            dst = buf[:nbytes].view(src.dtype).view(src.shape)
+            dst.copy_(src, non_blocking=True)
+            return dst.numpy()
+        return async_copy_to_np(src)
+
+    def copy_sampled(self, src: torch.Tensor) -> np.ndarray:
+        return self._copy(self._sampled_bytes, src)
+
+    def copy_num_sampled(self, src: torch.Tensor) -> np.ndarray:
+        return self._copy(self._num_sampled_bytes, src)
+
+    def copy_sink_events(self, src: torch.Tensor) -> np.ndarray:
+        return self._copy(self._sink_events_bytes, src)
+
+    def copy_num_drafted(self, src: torch.Tensor) -> np.ndarray:
+        return self._copy(self._num_drafted_bytes, src)
+
+    def copy_num_verified(self, src: torch.Tensor) -> np.ndarray:
+        return self._copy(self._num_verified_bytes, src)
+
+
+class AsyncOutputRing:
+    """Fixed ring of AsyncOutputSlot instances sized beyond max concurrent
+    in-flight batches so pinned host views remain untouched until consumed."""
+
+    __slots__ = ("_slots", "_idx")
+
+    def __init__(
+        self,
+        max_num_reqs: int,
+        max_sampled_cols: int = 24,
+        ring_size: int = 8,
+    ) -> None:
+        size = max(2, int(ring_size))
+        self._slots = tuple(
+            AsyncOutputSlot(max_num_reqs, max_sampled_cols=max_sampled_cols)
+            for _ in range(size)
+        )
+        self._idx = 0
+
+    def next_slot(self) -> AsyncOutputSlot:
+        idx = self._idx
+        self._idx = (idx + 1) % len(self._slots)
+        return self._slots[idx]
+
+
 class AsyncOutput(AsyncModelRunnerOutput):
     def __init__(
         self,
@@ -126,6 +210,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None" = None,
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
+        output_slot: AsyncOutputSlot | None = None,
+        pre_cloned_counts: bool = False,
+        defer_copy: bool = False,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -134,18 +221,28 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        self.num_drafted_tokens_per_req = (
-            num_drafted_tokens_per_req.clone()
-            if num_drafted_tokens_per_req is not None
-            else None
-        )
-        self.num_verified_tokens_per_req = (
-            num_verified_tokens_per_req.clone()
-            if num_verified_tokens_per_req is not None
-            else None
-        )
+        if pre_cloned_counts:
+            self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
+            self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        else:
+            self.num_drafted_tokens_per_req = (
+                num_drafted_tokens_per_req.clone()
+                if num_drafted_tokens_per_req is not None
+                else None
+            )
+            self.num_verified_tokens_per_req = (
+                num_verified_tokens_per_req.clone()
+                if num_verified_tokens_per_req is not None
+                else None
+            )
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = (
+            output_slot.copy_event
+            if output_slot is not None
+            else torch.Event(blocking=True)
+        )
+        self._output_slot = output_slot
+        self._main_stream = main_stream
         self._has_fault: torch.Tensor | None = None
         self._copy_stream = copy_stream
         self.copy_draft_alloc: torch.Tensor | None = None
@@ -159,66 +256,104 @@ class AsyncOutput(AsyncModelRunnerOutput):
             sampled_token_ids = sink.tokens
             num_sampled_tokens = sink.num_tokens
             self.num_sampled_tokens = num_sampled_tokens
+        self._sampled_token_ids_gpu = sampled_token_ids
+        self._sink = sink
+        self.sampled_token_ids: np.ndarray | None = None
+        self.num_sampled_tokens_np: np.ndarray | None = None
+        self.num_drafted_tokens_per_req_np: np.ndarray | None = None
+        self.num_verified_tokens_per_req_np: np.ndarray | None = None
         self.sink_events: np.ndarray | None = None
         self.sink_recovered_logprobs: np.ndarray | None = None
         self.sink_recovered_ranks: np.ndarray | None = None
+        self.logprobs_tensors: LogprobsTensors | None = None
+        self.num_nans: np.ndarray | None = None
+        self.sampling_mask_tensors: SamplingMaskTensors | None = None
+        self.prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
+        self.prompt_token_id_logprobs_dict: dict[str, torch.Tensor] = {}
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
 
-        with stream(copy_stream, main_stream):
-            copy_stream.wait_stream(main_stream)
+        self._copy_deferred = False
+        if defer_copy:
+            self._copy_deferred = True
+        else:
+            with stream(copy_stream, main_stream):
+                self._enqueue_d2h_copies(wait_main=True, record_copy_event=True)
 
-            self.sampled_token_ids = async_copy_to_np(sampled_token_ids)
-            if sink is not None:
-                self.sink_events = async_copy_to_np(sink.events)
-                if sink.recovered_logprobs is not None:
-                    assert sink.recovered_ranks is not None
-                    self.sink_recovered_logprobs = async_copy_to_np(
-                        sink.recovered_logprobs
-                    )
-                    self.sink_recovered_ranks = async_copy_to_np(sink.recovered_ranks)
-            self.logprobs_tensors: LogprobsTensors | None = None
-            if sampler_output.logprobs_tensors is not None:
-                self.logprobs_tensors = (
-                    sampler_output.logprobs_tensors.to_cpu_nonblocking()
+    def _enqueue_d2h_copies(
+        self, *, wait_main: bool, record_copy_event: bool
+    ) -> None:
+        if wait_main:
+            self._copy_stream.wait_stream(self._main_stream)
+        slot = self._output_slot
+        sink = self._sink
+        sampler_output = self.sampler_output
+        self.sampled_token_ids = (
+            slot.copy_sampled(self._sampled_token_ids_gpu)
+            if slot is not None
+            else async_copy_to_np(self._sampled_token_ids_gpu)
+        )
+        if sink is not None:
+            self.sink_events = (
+                slot.copy_sink_events(sink.events)
+                if slot is not None
+                else async_copy_to_np(sink.events)
+            )
+            if sink.recovered_logprobs is not None:
+                assert sink.recovered_ranks is not None
+                self.sink_recovered_logprobs = async_copy_to_np(
+                    sink.recovered_logprobs
                 )
-            self.num_nans: np.ndarray | None = None
-            if sampler_output.num_nans is not None:
-                self.num_nans = async_copy_to_np(sampler_output.num_nans)
-            self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+                self.sink_recovered_ranks = async_copy_to_np(sink.recovered_ranks)
+        if sampler_output.logprobs_tensors is not None:
+            self.logprobs_tensors = (
+                sampler_output.logprobs_tensors.to_cpu_nonblocking()
+            )
+        if sampler_output.num_nans is not None:
+            self.num_nans = async_copy_to_np(sampler_output.num_nans)
+        self.num_sampled_tokens_np = (
+            slot.copy_num_sampled(self.num_sampled_tokens)
+            if slot is not None
+            else async_copy_to_np(self.num_sampled_tokens)
+        )
+        if self.num_drafted_tokens_per_req is not None:
             self.num_drafted_tokens_per_req_np = (
-                async_copy_to_np(self.num_drafted_tokens_per_req)
-                if self.num_drafted_tokens_per_req is not None
-                else None
+                slot.copy_num_drafted(self.num_drafted_tokens_per_req)
+                if slot is not None
+                else async_copy_to_np(self.num_drafted_tokens_per_req)
             )
+        if self.num_verified_tokens_per_req is not None:
             self.num_verified_tokens_per_req_np = (
-                async_copy_to_np(self.num_verified_tokens_per_req)
-                if self.num_verified_tokens_per_req is not None
-                else None
+                slot.copy_num_verified(self.num_verified_tokens_per_req)
+                if slot is not None
+                else async_copy_to_np(self.num_verified_tokens_per_req)
             )
-            self.sampling_mask_tensors: SamplingMaskTensors | None = None
-            if sampler_output.sampling_mask_tensors is not None:
-                self.sampling_mask_tensors = (
-                    sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
-                )
+        if sampler_output.sampling_mask_tensors is not None:
+            self.sampling_mask_tensors = (
+                sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
+            )
+        if self.model_runner_output.prompt_logprobs_dict:
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
                 for k, v in self.model_runner_output.prompt_logprobs_dict.items()
             }
-            token_id_logprobs = self.model_runner_output.prompt_token_id_logprobs_dict
+        token_id_logprobs = self.model_runner_output.prompt_token_id_logprobs_dict
+        if token_id_logprobs:
             self.prompt_token_id_logprobs_dict = {
                 k: v.to("cpu", non_blocking=True) for k, v in token_id_logprobs.items()
             }
-            if self.pending_aux_output is not None:
-                self.pending_aux_output.enqueue_cpu_copy(
-                    num_sampled=self.num_sampled_tokens_np,
-                    num_rejected=async_copy_to_np(sampler_output.num_rejected),
-                )
-            if self._has_fault_gpu is not None:
-                self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
-            self.copy_event.record(copy_stream)
+        if self.pending_aux_output is not None:
+            self.pending_aux_output.enqueue_cpu_copy(
+                num_sampled=self.num_sampled_tokens_np,
+                num_rejected=async_copy_to_np(sampler_output.num_rejected),
+            )
+        if self._has_fault_gpu is not None:
+            self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+        self._copy_deferred = False
+        if record_copy_event:
+            self.copy_event.record(self._copy_stream)
 
     def attach_copy_draft_alloc(
         self,
@@ -232,14 +367,22 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_draft_alloc_event = (
             alloc_event if alloc_event is not None else torch.Event(blocking=True)
         )
-        self._copy_draft_alloc_same_stream = (
+        same_stream = (
             copy_stream is self._copy_stream or copy_stream == self._copy_stream
         )
+        self._copy_draft_alloc_same_stream = same_stream
+        if self._copy_deferred and not same_stream:
+            with stream(self._copy_stream, self._main_stream):
+                self._enqueue_d2h_copies(wait_main=True, record_copy_event=True)
         if hasattr(copy_draft_alloc, "copy_to_cpu"):
             n = copy_draft_alloc.gpu.shape[0] if num_reqs is None else num_reqs
             self.copy_draft_alloc = copy_draft_alloc.gpu[:n]
             with stream(copy_stream, main_stream):
                 copy_stream.wait_stream(main_stream)
+                if self._copy_deferred:
+                    self._enqueue_d2h_copies(
+                        wait_main=False, record_copy_event=False
+                    )
                 copy_draft_alloc.copy_to_cpu(n)
                 self.copy_draft_alloc_np = copy_draft_alloc.np[:n]
                 self.copy_draft_alloc_event.record(copy_stream)
@@ -247,10 +390,17 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_draft_alloc = copy_draft_alloc.clone()
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
+            if self._copy_deferred:
+                self._enqueue_d2h_copies(
+                    wait_main=False, record_copy_event=False
+                )
             self.copy_draft_alloc_np = async_copy_to_np(self.copy_draft_alloc)
             self.copy_draft_alloc_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
+        if self._copy_deferred:
+            with stream(self._copy_stream, self._main_stream):
+                self._enqueue_d2h_copies(wait_main=True, record_copy_event=True)
         synced_draft_alloc = bool(
             self.copy_draft_alloc_np is not None
             and self.copy_draft_alloc_event is not None

@@ -105,6 +105,7 @@ from vllm.v1.worker.extensible_kv_cache import (
 from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
+    AsyncOutputRing,
     AsyncPoolingOutput,
     StepTimingCollector,
     new_d2h_stream,
@@ -314,6 +315,15 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
         )
         self.num_draft_steps = vllm_config.num_speculative_tokens
         self.copy_drafter: Any = None
+        self._async_output_ring: AsyncOutputRing | None = (
+            AsyncOutputRing(
+                max_num_reqs=self.max_num_reqs,
+                max_sampled_cols=max(8, self.num_speculative_steps + 4),
+                ring_size=max(8, vllm_config.max_concurrent_batches + 4),
+            )
+            if current_platform.is_cuda_alike()
+            else None
+        )
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -1787,16 +1797,10 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
         # compact_batch's budget is only primed when drafts are scheduled.
         adaptive_verification = self.adaptive_verification if draft_tokens else None
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING or adaptive_verification is not None:
-            if getattr(self, "_use_spark_tilelang", False):
-                from spark_ds41.sampling import tilelang_inputs
-
-                tilelang_inputs.padding_rows(
-                    self.input_buffers.is_padding, num_tokens, num_tokens_after_padding
-                )
-            else:
-                is_padding[:num_tokens].fill_(False)
-                is_padding[num_tokens:].fill_(True)
+        need_padding_rows = (
+            envs.VLLM_MOE_SKIP_PADDING or adaptive_verification is not None
+        )
+        use_spark_tl = getattr(self, "_use_spark_tilelang", False)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1970,11 +1974,42 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
 
         # Dead verification rows are marked inside the draft combine;
         # sample() clamps committed tokens to live rows.
+        fused_padding_rows = (
+            num_tokens_after_padding
+            if use_spark_tl
+            and need_padding_rows
+            and getattr(adaptive_verification, "_realloc_ring_size", 0) > 0
+            else 0
+        )
         dead_rows = None
-        if adaptive_verification is not None and self.batch_sharder is None and hasattr(adaptive_verification, "dead_row_args"):
-            dead_rows = adaptive_verification.dead_row_args(
-                self.input_buffers.is_padding, num_reqs
+        if (
+            adaptive_verification is not None
+            and self.batch_sharder is None
+            and hasattr(adaptive_verification, "dead_row_args")
+        ):
+            dead_rows = (
+                adaptive_verification.dead_row_args(
+                    self.input_buffers.is_padding,
+                    num_reqs,
+                    padded_rows=fused_padding_rows,
+                )
+                if fused_padding_rows > 0
+                else adaptive_verification.dead_row_args(
+                    self.input_buffers.is_padding, num_reqs
+                )
             )
+        if need_padding_rows and (
+            dead_rows is None or getattr(dead_rows, "padded_rows", 0) <= 0
+        ):
+            if use_spark_tl:
+                from spark_ds41.sampling import tilelang_inputs
+
+                tilelang_inputs.padding_rows(
+                    self.input_buffers.is_padding, num_tokens, num_tokens_after_padding
+                )
+            else:
+                is_padding[:num_tokens].fill_(False)
+                is_padding[num_tokens:].fill_(True)
         self._dead_row_cut = dead_rows.cut if dead_rows is not None else None
 
         if adaptive_verification is not None and hasattr(adaptive_verification, "step_steps"):
@@ -2964,7 +2999,21 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch)
         )
-        # Start async output copy here so that it can overlap with speculator proposal.
+        # Start async output copy here (or coalesce onto output_copy_stream
+        # with copy_draft_alloc right before speculator.propose launches).
+        output_ring = getattr(self, "_async_output_ring", None)
+        pre_cloned_counts = bool(
+            num_drafted_tokens_per_req is None
+            and self.adaptive_verification is not None
+            and getattr(self.adaptive_verification, "_realloc_ring_size", 0) > 0
+        )
+        defer_output_copy = bool(
+            self.speculator is not None
+            and self.copy_drafter is not None
+            and num_spec_tokens > 0
+            and not self.check_ep_fault
+            and pending_aux_output is None
+        )
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -2975,6 +3024,11 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            output_slot=(
+                output_ring.next_slot() if output_ring is not None else None
+            ),
+            pre_cloned_counts=pre_cloned_counts,
+            defer_copy=defer_output_copy,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -3021,24 +3075,20 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 if hasattr(self.speculator, "_dspark_use_acceptance_estimator"):
-                    observed_rejected = num_rejected
-                    if getattr(sampler_output, "sink", None) is not None:
-                        from spark_ds41.sampling.sink import SinkOutcome
-
-                        observed_rejected = observed_rejected.masked_fill(
-                            sampler_output.sink.events[:, 0] == SinkOutcome.REJECTED,
-                            0,
-                        )
+                    sink_obj = getattr(sampler_output, "sink", None)
                     self.speculator.prepare_propose(
                         input_batch,
                         num_sampled,
-                        observed_rejected,
+                        num_rejected,
                         self.sampler,
                         dead_row_cut=getattr(self, "_dead_row_cut", None),
                         copy_int_state=(
                             self.copy_drafter.int_state
                             if self.copy_drafter is not None
                             else None
+                        ),
+                        sink_events=(
+                            sink_obj.events if sink_obj is not None else None
                         ),
                     )
                 else:
