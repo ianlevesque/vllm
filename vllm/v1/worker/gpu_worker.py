@@ -1672,6 +1672,11 @@ class Worker(SparkWorkerMixin, WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        sample_guard = getattr(self, "_roce_sample_tokens_guard", None)
+        if sample_guard is not None:
+            with sample_guard() as finish_roce:
+                output = self.model_runner.sample_tokens(grammar_output)
+                return finish_roce(output)
         with _collective_cause(
             getattr(self, "_roce_failure", lambda: None),
             busy_mode=getattr(self, "_roce_step_busy_mode_value", "spin"),
@@ -1702,28 +1707,19 @@ class Worker(SparkWorkerMixin, WorkerBase):
             assert self._pp_transport is not None
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
 
-        _mode_fn = getattr(self, "_roce_step_busy_mode", None)
-        _roce_busy_mode = (
-            _mode_fn(scheduler_output) if _mode_fn is not None else "spin"
-        )
-        self._roce_step_busy_mode_value = _roce_busy_mode
-        with _collective_cause(
-            getattr(self, "_roce_failure", lambda: None),
-            busy_mode=_roce_busy_mode,
-        ):
+        def _run_forward_and_send() -> tuple[Any, bool]:
             with self.annotate_profile(scheduler_output):
-                output = self.model_runner.execute_model(
+                out = self.model_runner.execute_model(
                     scheduler_output, intermediate_tensors
                 )
-                if self.model_runner.is_pooling_model and output is None:
-                    output = self.model_runner.pool()
+                if self.model_runner.is_pooling_model and out is None:
+                    out = self.model_runner.pool()
                 if isinstance(
-                    output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
+                    out, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
                 ):
-                    roce_guarded = getattr(self, "_roce_guarded", None)
-                    return roce_guarded(output) if roce_guarded is not None else output
+                    return out, True
 
-            assert isinstance(output, IntermediateTensors)
+            assert isinstance(out, IntermediateTensors)
             parallel_config = self.vllm_config.parallel_config
             assert (
                 parallel_config.distributed_executor_backend != "external_launcher"
@@ -1735,20 +1731,46 @@ class Worker(SparkWorkerMixin, WorkerBase):
                 dst = (pp_group.rank_in_group + 1) % pp_group.world_size
                 keys = [
                     k
-                    for k in sorted(output.tensors.keys())
-                    if output.tensors[k].numel() > 0
+                    for k in sorted(out.tensors.keys())
+                    if out.tensors[k].numel() > 0
                 ]
                 if keys:
                     _sparknet_pp_p2p.send_tensor_dict_fixed(
-                        output.tensors, keys, dst=dst
+                        out.tensors, keys, dst=dst
                     )
             else:
                 assert self._pp_transport is not None
-                self._pp_transport.send(output.tensors, get_pp_group())
+                self._pp_transport.send(out.tensors, get_pp_group())
+            return (
+                self.model_runner.pool()
+                if self.model_runner.is_pooling_model
+                else None,
+                False,
+            )
 
-        if self.model_runner.is_pooling_model:
-            return self.model_runner.pool()
-        return None
+        exec_guard = getattr(self, "_roce_execute_model_guard", None)
+        if exec_guard is not None:
+            with exec_guard(scheduler_output) as finish_roce:
+                output, guard_result = _run_forward_and_send()
+                if guard_result:
+                    return finish_roce(output)
+                finish_roce(None)
+                return output
+
+        _mode_fn = getattr(self, "_roce_step_busy_mode", None)
+        _roce_busy_mode = (
+            _mode_fn(scheduler_output) if _mode_fn is not None else "spin"
+        )
+        self._roce_step_busy_mode_value = _roce_busy_mode
+        with _collective_cause(
+            getattr(self, "_roce_failure", lambda: None),
+            busy_mode=_roce_busy_mode,
+        ):
+            output, guard_result = _run_forward_and_send()
+            if guard_result:
+                roce_guarded = getattr(self, "_roce_guarded", None)
+                return roce_guarded(output) if roce_guarded is not None else output
+        return output
 
     def next_kv_transfer_poll_time(self) -> float | None:
         return self.model_runner.kv_connector.next_poll_time()
