@@ -701,6 +701,18 @@ class SpeculativeConfig:
     adaptive_verification_wide_row_cost_scale: float = Field(default=0.50, gt=0.0)
     """Marginal row-cost multiplier above adaptive_verification_wide_row_cost_knee."""
 
+    adaptive_verification_c1_concave: bool = False
+    """Use calibrated concave row-cost scaling above the 16-row knee at c1."""
+
+    copy_drafts_max_drafts: int = Field(default=16, ge=1, le=31)
+    """Maximum copy drafts per step per request (1..31, within one warp)."""
+
+    copy_drafts_min_match: int = Field(default=16, ge=1)
+    """Minimum exact suffix match length that proposes a copy draft."""
+
+    copy_drafts_initial_drafts: int = Field(default=8, ge=1)
+    """Initial copy draft cap before doubling on full acceptance."""
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -831,6 +843,10 @@ class SpeculativeConfig:
             "adaptive_verification_high_row_cost_scale",
             "adaptive_verification_wide_row_cost_knee",
             "adaptive_verification_wide_row_cost_scale",
+            "adaptive_verification_c1_concave",
+            "copy_drafts_max_drafts",
+            "copy_drafts_min_match",
+            "copy_drafts_initial_drafts",
             "draft_sample_method",
             "dspark_draft_topk",
             "xpress_topc",
@@ -1635,6 +1651,10 @@ class SpeculativeConfig:
             ("adaptive_verification_high_row_cost_scale", 0.65),
             ("adaptive_verification_wide_row_cost_knee", 32),
             ("adaptive_verification_wide_row_cost_scale", 0.50),
+            ("adaptive_verification_c1_concave", False),
+            ("copy_drafts_max_drafts", 16),
+            ("copy_drafts_min_match", 16),
+            ("copy_drafts_initial_drafts", 8),
         ):
             if getattr(self, field_name) != default_value and (
                 self.method != "dspark" or not self.enable_adaptive_verification
@@ -1648,11 +1668,14 @@ class SpeculativeConfig:
             and self.enable_adaptive_verification
             and self.draft_sample_method == "greedy"
         ):
+            eff_max_drafts = max(
+                int(self.copy_drafts_max_drafts),
+                int(self.num_speculative_tokens or 0),
+            )
             self.copy_drafts = CopyDraftsConfig(
-                max_drafts=max(
-                    CopyDraftsConfig().max_drafts,
-                    int(self.num_speculative_tokens or 0),
-                )
+                min_match=int(self.copy_drafts_min_match),
+                max_drafts=eff_max_drafts,
+                initial_drafts=min(int(self.copy_drafts_initial_drafts), eff_max_drafts),
             )
 
         if (
