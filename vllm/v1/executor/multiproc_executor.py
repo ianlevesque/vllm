@@ -578,6 +578,7 @@ class MultiprocExecutor(Executor):
         def get_response():
             responses = []
             has_failure = False
+            first_error: RuntimeError | None = None
 
             for mq in response_mqs:
                 dequeue_timeout = (
@@ -593,7 +594,11 @@ class MultiprocExecutor(Executor):
                         not self.vllm_config.parallel_config.enable_fault_tolerance
                         or self.is_failed
                     ):
-                        raise RuntimeError("Worker failed with KV connector output")
+                        if first_error is None:
+                            first_error = RuntimeError(
+                                "Worker failed with KV connector output"
+                            )
+                        continue
                     has_failure = True
                     assert isinstance(result, KVConnectorOutput)
                     responses.append(result)
@@ -602,13 +607,18 @@ class MultiprocExecutor(Executor):
                         not self.vllm_config.parallel_config.enable_fault_tolerance
                         or self.is_failed
                     ):
-                        raise RuntimeError(
-                            f"Worker failed with error '{result}', please check the"
-                            " stack trace above for the root cause"
-                        )
+                        if first_error is None:
+                            first_error = RuntimeError(
+                                f"Worker failed with error '{result}', please check the"
+                                " stack trace above for the root cause"
+                            )
+                        continue
                     has_failure = True
                 else:
                     responses.append(result)
+
+            if first_error is not None:
+                raise first_error
 
             if has_failure:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []
