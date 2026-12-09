@@ -368,10 +368,22 @@ class DefaultModelLoader(BaseModelLoader):
                 if self.load_config.load_format == "instanttensor":
                     vllm_config = get_current_vllm_config_or_none()
                     engram_config = vllm_config.engram_config if vllm_config else None
+                    prefix_tuple = source.weight_name_prefixes
+                    base_unused = source.is_unused_weight
+                    if prefix_tuple or base_unused is not None:
+                        def _is_unused(weight_name: str) -> bool:
+                            if prefix_tuple and not any(
+                                weight_name.startswith(p) for p in prefix_tuple
+                            ):
+                                return True
+                            return bool(base_unused is not None and base_unused(weight_name))
+                    else:
+                        _is_unused = None
                     return instanttensor_weights_iterator(
                         files,
                         self.load_config.use_tqdm_on_load,
                         local_expert_ids=self.local_expert_ids,
+                        is_unused_weight=_is_unused,
                         load_engram_on_cpu=bool(
                             engram_config and engram_config.cpu_offload
                         ),
@@ -405,7 +417,14 @@ class DefaultModelLoader(BaseModelLoader):
                     weight_name_prefixes=source.weight_name_prefixes,
                 )
 
-            if source.file_weight_filter is not None:
+            if (
+                source.file_weight_filter is not None
+                and self.load_config.load_format == "instanttensor"
+            ):
+                weights_iterator = self._instanttensor_file_backed_weights_iterator(
+                    hf_weights_files, source
+                )
+            elif source.file_weight_filter is not None:
                 from spark_ds41.direct_io.weight_transfer import (
                     file_backed_safetensors_weights_iterator,
                 )
@@ -470,6 +489,100 @@ class DefaultModelLoader(BaseModelLoader):
         )
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
+
+    def create_model(
+        self, vllm_config, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        import importlib.util
+
+        if (
+            self.load_config.load_format == "instanttensor"
+            and os.environ.get("VLLM_INSTANTTENSOR_WEIGHT_ARENA", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "off", "no", "none")
+            and importlib.util.find_spec("spark_ds41") is not None
+        ):
+            device = torch.device(
+                self.load_config.device or vllm_config.device_config.device
+            )
+            if device.type == "cuda":
+                from spark_ds41.direct_io.direct_loader import (
+                    bind_weight_arena,
+                    defer_arena_weight_alloc,
+                )
+
+                with defer_arena_weight_alloc():
+                    model = super().create_model(vllm_config, model_config, prefix)
+                bind_weight_arena(
+                    model,
+                    device,
+                    order13_sponge=True,
+                    retain_sponge=True,
+                )
+                return model
+        return super().create_model(vllm_config, model_config, prefix)
+
+    def _instanttensor_file_backed_weights_iterator(
+        self,
+        hf_weights_files: list[str],
+        source: Source,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        """Single-pass InstantTensor loader with zero-RAM meta descriptors for
+        file-backed tables (e.g. disk Engram shards)."""
+        from spark_ds41.direct_io.weight_transfer import (
+            file_source_tensor,
+            matches_weight_name_prefixes,
+            safetensors_file_sources,
+        )
+        from vllm.model_executor.model_loader.ep_weight_filter import (
+            should_skip_weight,
+        )
+
+        file_filter = source.file_weight_filter
+        assert file_filter is not None
+        prefixes = source.weight_name_prefixes
+        base_unused = source.is_unused_weight
+        vllm_config = get_current_vllm_config_or_none()
+        engram_config = vllm_config.engram_config if vllm_config else None
+
+        def _skip_ordinary(name: str) -> bool:
+            if prefixes and not matches_weight_name_prefixes(name, prefixes):
+                return True
+            if base_unused is not None and base_unused(name):
+                return True
+            return bool(file_filter(name))
+
+        ordinary_files: list[str] = []
+        file_descriptors: list[tuple[str, torch.Tensor]] = []
+        for path in hf_weights_files:
+            sources = safetensors_file_sources(path)
+            has_ordinary = False
+            for name in sorted(sources):
+                if prefixes and not matches_weight_name_prefixes(name, prefixes):
+                    continue
+                if base_unused is not None and base_unused(name):
+                    continue
+                if should_skip_weight(name, self.local_expert_ids):
+                    continue
+                if file_filter(name):
+                    file_descriptors.append((name, file_source_tensor(sources[name])))
+                else:
+                    has_ordinary = True
+            if has_ordinary:
+                ordinary_files.append(path)
+
+        if ordinary_files:
+            yield from instanttensor_weights_iterator(
+                ordinary_files,
+                self.load_config.use_tqdm_on_load,
+                local_expert_ids=self.local_expert_ids,
+                is_unused_weight=_skip_ordinary,
+                load_engram_on_cpu=bool(
+                    engram_config and engram_config.cpu_offload
+                ),
+            )
+        yield from file_descriptors
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
