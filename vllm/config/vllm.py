@@ -749,6 +749,20 @@ class VllmConfig:
         return self.num_speculative_tokens
 
     @property
+    def grammar_bitmask_stride(self) -> int:
+        """Rows per request in the structured-output grammar bitmask.
+
+        The scheduler fills one block of this many rows for each grammar
+        request and the GPU worker maps logits onto those blocks, so both read
+        it here: a row for every position a step can verify (copy drafts
+        included) and one for the bonus token, which diffusion LLMs do not
+        sample.
+        """
+        return max(self.num_speculative_tokens, self.num_verification_tokens) + (
+            0 if self.model_config.is_diffusion else 1
+        )
+
+    @property
     def max_decode_rows(self) -> int:
         return (
             self.scheduler_config.max_num_seqs * self.uniform_decode_query_len

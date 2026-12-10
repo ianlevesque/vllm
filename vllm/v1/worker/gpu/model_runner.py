@@ -670,7 +670,9 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
                 vocab_size=self.vocab_size,
-                mask_stride=self.decode_query_len,
+                # The scheduler's block per request: copy drafts verify more
+                # positions than decode_query_len counts.
+                mask_stride=self.vllm_config.grammar_bitmask_stride,
                 num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
             )
             if self.sink_config is not None:

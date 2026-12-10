@@ -371,7 +371,7 @@ class StructuredOutputManager:
                 max_num_spec_tokens, spec_config.num_verification_tokens
             )
         is_diffusion = self.vllm_config.model_config.is_diffusion
-        mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
+        mask_stride = self.vllm_config.grammar_bitmask_stride
 
         if self._grammar_bitmask is None:
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
