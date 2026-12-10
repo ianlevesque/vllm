@@ -936,7 +936,7 @@ def bind_weight_arena(
                     src = torch.empty((0,), dtype=torch.uint8, device=device).set_(
                         orig_storage
                     )
-                    cpu_copy = torch.empty((nbytes,), dtype=torch.uint8, device="cpu")
+                    cpu_copy = torch.zeros((nbytes,), dtype=torch.uint8, device="cpu")
                     cpu_copy.copy_(src)
                     cpu_snapshots[ptr] = cpu_copy
                     del src, orig_storage

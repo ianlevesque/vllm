@@ -55,4 +55,27 @@ def _configure_logging() -> None:
         pkg_logger.propagate = False
 
 
+def _ensure_64k_prefault_preload() -> None:
+    """Propagate ``libgb10_64k_prefault.so`` into ``LD_PRELOAD`` for child workers on
+    64 KiB ARM64 UMA hosts unless explicitly disabled."""
+    if os.environ.get("SPARK_DS41F_DISABLE_64K_PREFAULT", "0") in ("1", "true", "True"):
+        return
+    try:
+        if os.sysconf("SC_PAGE_SIZE") != 65536:
+            return
+    except (AttributeError, OSError, ValueError):
+        return
+    root = os.environ.get("VLLM_NATIVE_CACHE_DIR", "/opt/spark-ds41f/native")
+    lib_path = os.path.join(root, "libgb10_64k_prefault.so")
+    if not os.path.isfile(lib_path):
+        return
+    cur = os.environ.get("LD_PRELOAD", "").strip()
+    entries = [p for p in cur.replace(":", " ").split() if p]
+    if lib_path not in entries and not any(
+        os.path.basename(p) == "libgb10_64k_prefault.so" for p in entries
+    ):
+        os.environ["LD_PRELOAD"] = f"{lib_path}:{cur}" if cur else lib_path
+
+
+_ensure_64k_prefault_preload()
 _configure_logging()
