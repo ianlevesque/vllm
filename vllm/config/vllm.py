@@ -749,6 +749,18 @@ class VllmConfig:
         return self.num_speculative_tokens
 
     @property
+    def num_verified_draft_positions(self) -> int:
+        """Draft positions one request can verify in a step: those
+        num_spec_tokens_for_verification reserves, widened to
+        num_verification_tokens when copy drafts verify more. The V2 runner's
+        decode width (sampler, batch sharder, logits index expansion, decode
+        CUDA graphs) is this plus the bonus token."""
+        num_positions = self.num_spec_tokens_for_verification
+        if num_positions == 0:
+            return 0
+        return max(num_positions, self.num_verification_tokens)
+
+    @property
     def grammar_bitmask_stride(self) -> int:
         """Rows per request in the structured-output grammar bitmask.
 

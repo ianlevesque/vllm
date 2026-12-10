@@ -551,8 +551,10 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                 self.model_state.positions_depend_on_encoder
             )
 
+        # Copy drafts verify more positions than num_speculative_tokens; every
+        # consumer of the decode width has to hold the widest verification.
         self.decode_query_len = (
-            self.vllm_config.num_spec_tokens_for_verification
+            self.vllm_config.num_verified_draft_positions
             + self.model_state.num_new_sampled_tokens_per_step
         )
         self.uniform_decode_query_len = (
