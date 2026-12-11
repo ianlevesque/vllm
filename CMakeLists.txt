@@ -100,6 +100,22 @@ endif()
 #
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
 
+# Prefer the system CUDA toolkit (/usr/local/cuda) over pip's runtime-JIT
+# nvidia-cuda-nvcc wheel in /opt/venv/bin when no explicit toolkit root is set.
+# Without this, FindCUDA (invoked by Caffe2Config.cmake) picks /opt/venv/bin/nvcc
+# first on PATH and fails with missing CUDA_INCLUDE_DIRS / CUDA_CUDART_LIBRARY.
+if (NOT DEFINED CUDAToolkit_ROOT
+    AND NOT DEFINED ENV{CUDAToolkit_ROOT}
+    AND NOT DEFINED CUDA_TOOLKIT_ROOT_DIR
+    AND EXISTS "/usr/local/cuda/bin/nvcc"
+    AND EXISTS "/usr/local/cuda/include/cuda_runtime.h")
+  set(CUDAToolkit_ROOT "/usr/local/cuda")
+  set(CUDA_TOOLKIT_ROOT_DIR "/usr/local/cuda" CACHE PATH "System CUDA toolkit root" FORCE)
+  set(CUDA_NVCC_EXECUTABLE "/usr/local/cuda/bin/nvcc" CACHE FILEPATH "System nvcc" FORCE)
+  set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc" CACHE FILEPATH "System nvcc" FORCE)
+  set(NVCC_EXECUTABLE "/usr/local/cuda/bin/nvcc" CACHE FILEPATH "System nvcc" FORCE)
+endif()
+
 # Ensure the 'nvcc' command is in the PATH
 find_program(NVCC_EXECUTABLE nvcc)
 if (CUDA_FOUND AND NOT NVCC_EXECUTABLE)
