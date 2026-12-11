@@ -31,3 +31,6 @@ tokenspeed-mla==2.0.3; platform_system == "Linux"
 
 # Humming kernels for quantization gemm
 humming-kernels[cu13]==0.1.20
+# Keep Humming's transitive cuda-toolkit JIT helpers on CUDA 13.3 (matches
+# shared-vllm-runtime's source-built Torch/NCCL/TorchAudio CUDA 13.3 ABI).
+cuda-toolkit==13.3.1
