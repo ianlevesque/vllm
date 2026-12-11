@@ -32,6 +32,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import cache
 from math import gcd
 from multiprocessing import shared_memory
 from typing import TYPE_CHECKING, Any, Protocol
@@ -43,6 +44,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed._symmetric_memory
 from torch.distributed import Backend, ProcessGroup, Store
 from torch.distributed.constants import default_pg_timeout
+from torch.distributed.distributed_c10d import _get_default_timeout
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -688,6 +690,7 @@ class GroupCoordinator:
         maybe_ca_context = nullcontext()
         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
         maybe_aiter_ar_context = nullcontext()
+        maybe_b12x_context = nullcontext()
         from vllm.distributed.device_communicators.cuda_communicator import (
             CudaCommunicator,
         )
@@ -708,6 +711,10 @@ class GroupCoordinator:
                 if fi_pcie_ipc_ar_comm is not None:
                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
 
+            b12x_ar_comm = getattr(self.device_communicator, "b12x_ar_comm", None)
+            if b12x_ar_comm is not None:
+                maybe_b12x_context = b12x_ar_comm.capture(stream=stream)
+
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
             if aiter_ar_comm is not None:
@@ -724,6 +731,7 @@ class GroupCoordinator:
             maybe_ca_context,
             maybe_fi_pcie_ipc_context,
             maybe_aiter_ar_context,
+            maybe_b12x_context,
         ):
             yield graph_capture_context
 
@@ -1733,6 +1741,13 @@ def get_pcp_group() -> GroupCoordinator:
     return _PCP
 
 
+@cache
+def get_graph_capture_stream(device: torch.device) -> torch.cuda.Stream:
+    """The stream all graph_capture() calls on device share."""
+    # One per device: every new stream pins its own 32 MiB cuBLAS workspace.
+    return torch.cuda.Stream(device=device)
+
+
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     comm = getattr(group.device_communicator, "aiter_ar_comm", None)
     return comm is not None and comm.registers_graph_buffers
@@ -1758,7 +1773,9 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
     from vllm.platforms import current_platform
 
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
-    context = GraphCaptureContext(stream or torch.cuda.Stream(device=device))
+    # One capture stream per device unless the caller supplies its own:
+    # stream-keyed kernel workspaces (Marlin locks) must survive recapture.
+    context = GraphCaptureContext(stream or get_graph_capture_stream(device))
     # Let AITER all-reduce register captured buffers instead of copying them.
     # Not with DP AITER collectives: they reduce workspaces allocated earlier.
     non_expandable = (
@@ -1890,6 +1907,7 @@ def init_distributed_environment(
     local_rank: int = -1,
     backend: str = "nccl",
     timeout: timedelta | None = None,
+    network_wake_generation: int | None = None,
 ):
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -2000,6 +2018,19 @@ def init_distributed_environment(
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
                 distributed_init_method.removeprefix("file://"), world_size
+            )
+        if network_wake_generation is not None:
+            from vllm.distributed.network_sleep import transport_rendezvous_store
+
+            store = transport_rendezvous_store(
+                distributed_init_method,
+                rank,
+                world_size,
+                timeout
+                if timeout is not None
+                else _get_default_timeout(Backend(backend)),
+                network_wake_generation,
+                store,
             )
         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
             # split_group needs local_rank early to compute device_id for

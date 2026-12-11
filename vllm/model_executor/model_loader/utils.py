@@ -244,7 +244,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
         # Restore the CPU-resident parameters, ignoring new parameters.
         for name, p in module.named_parameters():
             if name in cpu_params:
-                p.data = torch.empty_like(
+                p.data = torch.zeros_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
 
@@ -253,7 +253,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
             if name in uva_offloaded_parameters and not getattr(
                 p, "_vllm_is_uva_offloaded", False
             ):
-                cpu_data = torch.empty_like(
+                cpu_data = torch.zeros_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
                 p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
