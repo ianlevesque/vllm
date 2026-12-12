@@ -1054,11 +1054,20 @@ class DeepSeekV41Parser(DeepSeekV4Parser):
         slot = self._arg_slot(raw_args)
         spans = slot.arg_token_id_spans if slot is not None else ()
         if _STRUCTURAL_ACTIVE:
-            result = _args_from_boundaries(
-                raw_args,
-                partial,
-                _structural_token_origin_boundaries(raw_args, spans or (), partial),
+            boundaries = _structural_token_origin_boundaries(
+                raw_args, spans or (), partial
             )
+            # Final conversion silently omits a head with no following
+            # boundary. Never authorize a call with that argument dropped.
+            if not partial and boundaries and boundaries[-1][2] is not None:
+                from vllm.exceptions import GenerationError
+
+                raise GenerationError(
+                    "Generated tool call has an incomplete DSML parameter "
+                    f"at argument character {boundaries[-1][0]}. "
+                    "Discard the incomplete call and retry the request."
+                )
+            result = _args_from_boundaries(raw_args, partial, boundaries)
         else:
             result = _token_origin_args(raw_args, partial, spans or ())
         return _unwrap_wrapper_args(
