@@ -2165,6 +2165,8 @@ class ModelConfig:
 
         available_params = [
             "repetition_penalty",
+            "repetition_detection",
+            "thinking_token_budget",
             "presence_penalty",
             "frequency_penalty",
             "temperature",

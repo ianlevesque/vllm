@@ -189,6 +189,9 @@ def _to_anthropic_stop_reason(
     """
     if finish_reason == "length":
         return "max_tokens", None
+    if finish_reason == "repetition":
+        sequence = stop_reason if isinstance(stop_reason, str) else "repetition_detected"
+        return "stop_sequence", sequence
     if finish_reason not in ("stop", "tool_calls"):
         return None, None
     if tool_complete:
