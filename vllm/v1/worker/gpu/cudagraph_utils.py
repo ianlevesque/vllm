@@ -231,11 +231,13 @@ class CudaGraphManager:
         single_request_prefill_tokens: int = 0,
         *,
         decode_query_len: int | None = None,
+        secondary_case_size_filter: Callable[[list[int], int], list[int]] | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
         self.specialize_full_decode = specialize_full_decode
         self.single_request_prefill_tokens = single_request_prefill_tokens
+        self._secondary_case_size_filter = secondary_case_size_filter
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -320,6 +322,12 @@ class CudaGraphManager:
                 case_idx += 1
             dispatch_map[n] = captured_with_lora[case_idx]
         return dispatch_map, captured_with_lora[-1]
+
+    def _filter_case_sizes(self, sizes: Sequence[int], case_id: int) -> list[int]:
+        out = list(sizes)
+        if case_id > 0 and self._secondary_case_size_filter is not None and out:
+            return list(self._secondary_case_size_filter(out, case_id))
+        return out
 
     def _resolve_effective_loras(self, num_active_loras: int) -> int:
         """Map an actual active-LoRA count to its captured graph case."""
@@ -409,15 +417,23 @@ class CudaGraphManager:
                 or compilation_config.max_cudagraph_capture_size
                 or 0
             )
+            dense_shapes = dense_varlen_decode_shapes(
+                self.max_num_reqs,
+                self.decode_query_len,
+                max_cg_capture_size,
+                getattr(self.vllm_config, "uniform_decode_query_len", None),
+            )
+            dense_tokens = [t for _, t in dense_shapes]
+            allowed_dense_by_case = {
+                case_id: set(self._filter_case_sizes(dense_tokens, case_id))
+                for case_id in self.lora_capture_cases
+            }
             for num_active_loras, (dense_num_reqs, num_tokens) in product(
                 self.lora_capture_cases,
-                dense_varlen_decode_shapes(
-                    self.max_num_reqs,
-                    self.decode_query_len,
-                    max_cg_capture_size,
-                    getattr(self.vllm_config, "uniform_decode_query_len", None),
-                ),
+                dense_shapes,
             ):
+                if num_tokens not in allowed_dense_by_case[num_active_loras]:
+                    continue
                 desc = BatchExecutionDescriptor(
                     cg_mode=decode_mode,
                     num_tokens=num_tokens,
@@ -440,9 +456,15 @@ class CudaGraphManager:
                 varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                     self.decode_query_len
                 )
+            allowed_varlen_by_case = {
+                case_id: set(self._filter_case_sizes(varlen_sizes, case_id))
+                for case_id in self.lora_capture_cases
+            }
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
+                if num_tokens not in allowed_varlen_by_case[num_active_loras]:
+                    continue
                 desc = BatchExecutionDescriptor(
                     cg_mode=decode_mode,
                     num_tokens=num_tokens,
@@ -466,9 +488,18 @@ class CudaGraphManager:
                 self.decode_max_reqs,
                 decode_max_tokens,
             )
+            allowed_decode_by_case: dict[tuple[int, int], set[int]] = {}
+            for q in {shape_q for _, shape_q in decode_shapes}:
+                q_reqs = [n for n, shape_q in decode_shapes if shape_q == q]
+                for case_id in self.lora_capture_cases:
+                    allowed_decode_by_case[(q, case_id)] = set(
+                        self._filter_case_sizes(q_reqs, case_id)
+                    )
             for (n, q), num_active_loras in product(
                 decode_shapes, self.lora_capture_cases
             ):
+                if n not in allowed_decode_by_case[(q, num_active_loras)]:
+                    continue
                 desc = BatchExecutionDescriptor(
                     cg_mode=decode_mode,
                     num_tokens=n * q,
@@ -481,9 +512,15 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     decode_descs.append(ubatch_desc)
 
+        allowed_prefill_by_case = {
+            case_id: set(self._filter_case_sizes(prefill_sizes, case_id))
+            for case_id in self.lora_capture_cases
+        }
         for num_tokens, num_active_loras in product(
             prefill_sizes, self.lora_capture_cases
         ):
+            if num_tokens not in allowed_prefill_by_case[num_active_loras]:
+                continue
             if mixed_mode:
                 # for PIECEWISE graphs there is no limit on requests when replaying
                 # i.e. no request padding is needed, so we leave it as None.
@@ -851,6 +888,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         single_request_prefill_tokens: int = 0,
         *,
         decode_query_len: int | None = None,
+        secondary_case_size_filter: Callable[[list[int], int], list[int]] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -863,6 +901,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             specialize_full_decode=specialize_full_decode,
             single_request_prefill_tokens=single_request_prefill_tokens,
             decode_query_len=decode_query_len,
+            secondary_case_size_filter=secondary_case_size_filter,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -1178,7 +1217,12 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        try:
+            super().capture(create_forward_fn, progress_bar_desc)
+        finally:
+            reset_hook = getattr(model_state, "reset_cudagraph_capture_hook", None)
+            if callable(reset_hook):
+                reset_hook()
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

@@ -1002,12 +1002,27 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
             decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
                 self.decode_query_len
             ),
-            lora_capture_cases=self.lora_capture_cases,
+            lora_capture_cases=(
+                self.lora_capture_cases
+                if self.lora_config
+                else getattr(
+                    self.model_state,
+                    "cudagraph_capture_cases",
+                    self.lora_capture_cases,
+                )
+            ),
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
             specialize_full_decode=self.model_state.specialize_full_decode_graphs,
             single_request_prefill_tokens=(
                 self.model_state.single_request_prefill_cudagraph_tokens
+            ),
+            secondary_case_size_filter=(
+                None
+                if self.lora_config
+                else getattr(
+                    self.model_state, "filter_secondary_cudagraph_sizes", None
+                )
             ),
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
@@ -1440,8 +1455,12 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
                         self.kv_cache_config,
                         pcp_manager=self.pcp_manager,
                         use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
+                        lora_capture_hook=(
+                            create_lora_capture_hook(self.lora_config, self)
+                            if self.lora_config
+                            else getattr(
+                                self.model_state, "cudagraph_capture_hook", None
+                            )
                         ),
                         pp_handler=self.pp_handler,
                     )
@@ -2407,6 +2426,12 @@ class GPUModelRunner(SparkModelRunnerMixin, LoRAModelRunnerMixin):
             num_active_loras = get_num_active_loras_for_dispatch(
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
+        elif not dummy_run and self.model_state is not None:
+            dispatch_case = getattr(
+                self.model_state, "cudagraph_dispatch_case", None
+            )
+            if callable(dispatch_case):
+                num_active_loras = dispatch_case(batch_req_state)
 
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
