@@ -2718,12 +2718,44 @@ class VllmConfig:
             self.max_decode_rows,
         )
 
+    def _one_shot_collective_max_rows(self) -> int | None:
+        parallel = getattr(self, "parallel_config", None)
+        tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+        if tp <= 1 or os.environ.get("NCCL_IB_DISABLE", "").strip() == "1":
+            return None
+        raw = os.environ.get("SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES", "").strip()
+        if not raw:
+            return None
+        text = raw.upper()
+        mult = 1
+        for suffix, scale in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024), ("B", 1)):
+            if text.endswith(suffix):
+                text = text[: -len(suffix)].strip()
+                mult = scale
+                break
+        if not text.isdigit() or int(text) <= 0:
+            return None
+        limit = int(text) * mult
+        model = getattr(self, "model_config", None)
+        if model is None or not hasattr(model, "get_hidden_size"):
+            return None
+        dtype = getattr(model, "dtype", None)
+        itemsize = int(getattr(dtype, "itemsize", 0) or 0)
+        row_bytes = int(model.get_hidden_size() or 0) * itemsize
+        if row_bytes <= 0:
+            return None
+        padded_above = -(-(limit // row_bytes + 1) // tp) * tp
+        return max(0, padded_above - tp)
+
     def _fit_copy_capture_sizes(self) -> None:
         compilation = self.compilation_config
         uniform_rows = (
             self.scheduler_config.max_num_seqs * self.uniform_decode_query_len
         )
         rows = self.max_decode_rows
+        one_shot_cap = VllmConfig._one_shot_collective_max_rows(self)
+        if one_shot_cap is not None and rows > one_shot_cap:
+            rows = max(uniform_rows, one_shot_cap)
         sizes = compilation.cudagraph_capture_sizes
         largest = compilation.max_cudagraph_capture_size
         if largest is None and sizes:
