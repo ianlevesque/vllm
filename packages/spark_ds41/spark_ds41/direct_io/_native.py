@@ -27,7 +27,9 @@ from pathlib import Path
 
 _LOCK = threading.Lock()
 _SOURCE = Path(__file__).with_name("_storage.c")
+_PREFAULT_SOURCE = Path(__file__).with_name("_prefault64k.c")
 _NAME = "_direct_io_storage"
+PREFAULT_LIB_NAME = "libgb10_64k_prefault.so"
 _DEFAULT_PREBUILT_ROOT = Path("/opt/spark-ds41f/native")
 ABI_VERSION = 1
 
@@ -63,8 +65,56 @@ def _prebuilt_target() -> Path | None:
     return target if target.is_file() else None
 
 
+def prebuild_prefault(root: Path | str | None = None) -> Path:
+    """Compile ``libgb10_64k_prefault.so`` into ``root / PREFAULT_LIB_NAME``."""
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    if not compiler or not shutil.which(compiler[0]):
+        raise RuntimeError("the direct loader needs a C99 compiler (CC or cc)")
+    compiler[0] = shutil.which(compiler[0])
+    cuda = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")).resolve()
+    dest_root = Path(
+        root or os.environ.get("VLLM_NATIVE_CACHE_DIR", _DEFAULT_PREBUILT_ROOT)
+    )
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = dest_root / PREFAULT_LIB_NAME
+    flags = [
+        "-O2",
+        "-std=c99",
+        "-shared",
+        "-fPIC",
+        "-pthread",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ]
+    if platform.machine() in ("aarch64", "arm64"):
+        flags.append("-march=armv8.2-a+lse")
+    with tempfile.TemporaryDirectory(dir=dest_root) as temporary:
+        output = Path(temporary) / PREFAULT_LIB_NAME
+        command = [
+            *compiler,
+            *flags,
+            f"-I{cuda / 'include'}",
+            str(_PREFAULT_SOURCE),
+            f"-L{cuda / 'lib64'}",
+            f"-Wl,-rpath,{cuda / 'lib64'}",
+            "-lcudart",
+            "-ldl",
+            "-o",
+            str(output),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(
+                "libgb10_64k_prefault.so did not build:\n" + result.stderr
+            )
+        os.replace(output, dest)
+    return dest
+
+
 def prebuild(root: Path | str | None = None) -> Path:
     """Compile the helper and install it under ``root / 'direct_io' / <source_digest>``."""
+    prebuild_prefault(root)
     built = _build(ignore_prebuilt=True)
     dest_dir = Path(
         root or os.environ.get("VLLM_NATIVE_CACHE_DIR", _DEFAULT_PREBUILT_ROOT)
