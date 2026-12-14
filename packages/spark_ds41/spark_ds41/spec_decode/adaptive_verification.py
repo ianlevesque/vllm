@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import os
 import time
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,11 @@ logger = init_logger(__name__)
 # token past its last live row. Decided on device, inside the draft combine,
 # from the current drafts' confidences; the batch shape is unchanged. 0 = off.
 _DEAD_ROWS_TAU = get_dead_rows_tau()
+_UNCLAMP_DEAD_ROWS_TAU = (
+    os.environ.get("SPARK_DS41F_UNCLAMP_DEAD_ROWS_TAU", "0") == "1"
+)
+_MARGINAL_TAU = os.environ.get("SPARK_DS41F_MARGINAL_TAU", "0") == "1"
+_MARGINAL_TAU_CAP = float(os.environ.get("SPARK_DS41F_MARGINAL_TAU_CAP", "0.25"))
 _CONFIGURED_FROM_VLLM_CONFIG = False
 
 
@@ -778,6 +784,8 @@ class AdaptiveVerificationManager:
         if tau <= 0.0:
             return 0.0
         if self._is_calibrated() and self.row_cost > 0.0:
+            if _UNCLAMP_DEAD_ROWS_TAU:
+                return tau
             eff_row_cost = self._calibrated_row_cost(num_reqs=num_reqs)
             return min(tau, 2.0 * eff_row_cost / (1.0 + 3.0 * eff_row_cost))
         return tau
@@ -937,7 +945,10 @@ class AdaptiveVerificationManager:
             utilities = expected_tokens / costs
             draft_budget = int(np.argmax(utilities))
             if (
-                0 < num_verification_reqs < num_reqs
+                (
+                    (0 < num_verification_reqs < num_reqs)
+                    or (_MARGINAL_TAU and num_verification_reqs >= 2)
+                )
                 and self._is_calibrated()
                 and tau > 0.0
                 and draft_budget > 0
@@ -949,8 +960,12 @@ class AdaptiveVerificationManager:
                     * (costs[k_ref + 1] - costs[k_ref])
                     / costs[k_ref]
                 )
-                step_cap = float(
-                    getattr(self, "calibrated_step_tau_cap", CALIBRATED_STEP_TAU_CAP)
+                step_cap = (
+                    _MARGINAL_TAU_CAP
+                    if _MARGINAL_TAU
+                    else float(
+                        getattr(self, "calibrated_step_tau_cap", CALIBRATED_STEP_TAU_CAP)
+                    )
                 )
                 self._step_dead_rows_tau = max(tau, min(step_cap, marginal_s))
             else:
