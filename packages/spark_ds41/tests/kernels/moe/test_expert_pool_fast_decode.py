@@ -1,0 +1,664 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from spark_ds41.expert_slots.cache import (
+    ExpertPackMeta,
+    GlobalExpertSlotPool,
+    pack_layer_experts,
+)
+from spark_ds41.tilelang import linear
+from spark_ds41.tilelang.moe import MoeExpertsV41Plan
+
+
+def _make_random_weights(
+    num_experts: int, hidden: int, intermediate: int, *, seed: int
+):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    w13 = torch.randint(
+        0,
+        256,
+        (num_experts, 2 * intermediate, hidden // 2),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=gen,
+    ).view(torch.int8)
+    s13 = torch.randint(
+        125,
+        129,
+        (num_experts, 2 * intermediate, hidden // 32),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=gen,
+    )
+    w2 = torch.randint(
+        0,
+        256,
+        (num_experts, hidden, intermediate // 2),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=gen,
+    ).view(torch.int8)
+    s2 = torch.randint(
+        125,
+        129,
+        (num_experts, hidden, intermediate // 32),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=gen,
+    )
+    return w13, s13, w2, s2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_fast_host_route_and_victim_select_bit_exact_with_python_path(
+    tmp_path: Path, id_dtype: torch.dtype
+):
+    """Verify C decode_split_routes + C pool_select_victims produce bit-identical
+    outputs and eviction decisions across 100%-hit, 100%-miss, mixed hit/miss,
+    and padding-only steps."""
+    hidden = 256
+    intermediate = 128
+    topk = 4
+    num_experts = 16
+    total_slots = 10
+
+    w0 = _make_random_weights(num_experts, hidden, intermediate, seed=5151)
+    w1 = _make_random_weights(num_experts, hidden, intermediate, seed=5152)
+
+    ref_plan = MoeExpertsV41Plan(
+        num_experts, topk, hidden, intermediate, swiglu_limit=7.0, out_dtype=torch.bfloat16
+    )
+    pool_plan = MoeExpertsV41Plan(
+        num_experts,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    ref_plan.declare_kernels()
+    pool_plan.declare_kernels()
+
+    ref_w0 = ref_plan.prepare_weights(*w0)
+    ref_w1 = ref_plan.prepare_weights(*w1)
+    meta = ExpertPackMeta.from_plan(pool_plan)
+    p0 = pack_layer_experts(
+        tmp_path / "fast_l0.bin", meta, *pool_plan.prepare_weights(*w0)
+    )
+    p1 = pack_layer_experts(
+        tmp_path / "fast_l1.bin", meta, *pool_plan.prepare_weights(*w1)
+    )
+
+    pool = GlobalExpertSlotPool(
+        meta,
+        total_slots=total_slots,
+        half_life_steps=16.0,
+        prefill_protect_rows=8,
+    )
+    try:
+        assert pool.fast_host_route is True
+        v0 = pool.register_layer(meta=meta, pack_path=p0, nowait_decode=False)
+        v1 = pool.register_layer(meta=meta, pack_path=p1, nowait_decode=False)
+        v0.preload_experts_from_disk([0, 1, 2, 3, 4])
+        v1.preload_experts_from_disk([0, 1, 2, 3, 4])
+
+        rows = 4
+        x_bf16 = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        x_q = linear.cast_mxfp8(x_bf16)
+        tw = torch.softmax(
+            torch.randn(rows, topk, dtype=torch.float32, device="cuda"), dim=-1
+        )
+        shared_t = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+
+        batches = [
+            # 100% hits + dead padding row
+            [[0, 1, 2, 3], [1, 2, 3, 4], [0, 4, 1, 2], [-1, -1, -1, -1]],
+            # Mixed hits + misses forcing C pool_select_victims eviction
+            [[0, 1, 10, 11], [2, 12, 3, 13], [1, 10, 2, 12], [-1, -1, -1, -1]],
+            # 100% misses with deferred callable shared
+            [[6, 7, 8, 9], [7, 8, 9, 14], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+            # All padding (-1)
+            [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+        ]
+
+        for step_ids in batches:
+            ids = torch.tensor(step_ids, dtype=id_dtype, device="cuda")
+            shared_calls = [0]
+
+            def _deferred_shared():
+                shared_calls[0] += 1
+                return shared_t
+
+            out_ref = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+            out_fast = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+            ref_plan.run(x_q, ids, tw, ref_w0, out_ref, shared=shared_t)
+            v0.run(pool_plan, x_q, ids, tw, out_fast, shared=_deferred_shared)
+            torch.cuda.synchronize()
+            live = (ids >= 0).any(dim=-1)
+            if live.any():
+                assert torch.equal(out_ref[live], out_fast[live])
+            assert shared_calls[0] == 1
+
+            out_ref1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+            out_fast1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+            ref_plan.run(x_q, ids, tw, ref_w1, out_ref1, shared=shared_t)
+            v1.run(pool_plan, x_q, ids, tw, out_fast1, shared=lambda: shared_t)
+            torch.cuda.synchronize()
+            if live.any():
+                assert torch.equal(out_ref1[live], out_fast1[live])
+
+        summary = pool.timing_summary()
+        assert summary["decode_steps"] == len(batches)
+        assert summary["host_sync_ns"] > 0
+        assert summary["host_route_evict_ns"] > 0
+        assert (
+            summary["w13_wait_bg_busy_ns"] + summary["w13_wait_bg_idle_ns"]
+            == summary["w13_wait_ns"]
+        )
+    finally:
+        pool.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_priority_io_defers_captured_nowait_behind_demand_misses(tmp_path: Path):
+    """Verify priority_io does not dump captured nowait draft misses into io_uring
+    ahead of a demand-miss target layer, and drains them cleanly once demand finishes."""
+    hidden = 256
+    intermediate = 128
+    topk = 2
+    total_slots = 16
+
+    w_t0 = _make_random_weights(16, hidden, intermediate, seed=6101)
+    w_t1 = _make_random_weights(16, hidden, intermediate, seed=6102)
+    w_dr = _make_random_weights(8, hidden, intermediate, seed=6103)
+
+    pool_plan16 = MoeExpertsV41Plan(
+        16,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    pool_plan8 = MoeExpertsV41Plan(
+        8,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    pool_plan16.declare_kernels()
+    pool_plan8.declare_kernels()
+
+    meta16 = ExpertPackMeta.from_plan(pool_plan16)
+    meta8 = ExpertPackMeta.from_plan(pool_plan8)
+    p0 = pack_layer_experts(
+        tmp_path / "prio_t0.bin", meta16, *pool_plan16.prepare_weights(*w_t0)
+    )
+    p1 = pack_layer_experts(
+        tmp_path / "prio_t1.bin", meta16, *pool_plan16.prepare_weights(*w_t1)
+    )
+    pd = pack_layer_experts(
+        tmp_path / "prio_dr.bin", meta8, *pool_plan8.prepare_weights(*w_dr)
+    )
+
+    pool = GlobalExpertSlotPool(
+        meta16,
+        total_slots=total_slots,
+        half_life_steps=16.0,
+        prefill_protect_rows=8,
+    )
+    try:
+        assert pool.priority_io is True
+        v0 = pool.register_layer(meta=meta16, pack_path=p0, nowait_decode=False)
+        v1 = pool.register_layer(meta=meta16, pack_path=p1, nowait_decode=False)
+        vd = pool.register_layer(meta=meta8, pack_path=pd, nowait_decode=True)
+
+        v0.preload_experts_from_disk([0, 1])
+        v1.preload_experts_from_disk([0, 1])
+        vd.preload_experts_from_disk([0, 1])
+
+        # Simulate captured draft replay missing 5 cold experts [2, 3, 4, 5, 6]
+        vd._captured_topk = 2
+        assert vd._captured_topk_np is not None
+        vd._captured_topk_np[:6] = [2, 3, 4, 5, 6, 0]
+        pool.notify_nowait_graph_replay(3)
+
+        rows = 2
+        x_bf16 = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        x_q = linear.cast_mxfp8(x_bf16)
+        tw = torch.softmax(
+            torch.randn(rows, topk, dtype=torch.float32, device="cuda"), dim=-1
+        )
+        out = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+
+        # Layer 0 has a non-None dummy next_lookahead (non-final layer) and demand misses [8, 9]:
+        # captured draft misses must sit in _deferred_nowait_queue (0 bg_bytes_read during v0!)
+        dummy_pred = SimpleNamespace(predict_ranked_experts=lambda *_a, **_kw: [])
+        ids_miss = torch.tensor([[0, 8], [1, 9]], dtype=torch.int32, device="cuda")
+        v0.run(
+            pool_plan16,
+            x_q,
+            ids_miss,
+            tw,
+            out,
+            next_lookahead=(dummy_pred, v1),
+            lookahead_hidden=x_bf16,
+        )
+        rstats_after_v0 = dict(pool._mod.stats(pool._reader))
+        assert rstats_after_v0["w13_waits_bg_busy"] == 0
+        assert len(pool._deferred_nowait_queue) == 5
+
+        # Layer 1 is the final layer (next_lookahead=None): after its demand reads finish,
+        # it drains at most 2 background draft reads while NVMe is idle.
+        v1.run(pool_plan16, x_q, ids_miss, tw, out, next_lookahead=None)
+        assert 1 <= len(pool.bg_inflight_map) + sum(
+            1 for e in (2, 3, 4, 5, 6) if int(vd.expert_to_slot_np[e]) >= 0
+        ) <= 2
+        assert len(pool._deferred_nowait_queue) == 3
+    finally:
+        pool.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_deferred_pool_allocation_and_breakable_shared_mxfp8_replay(tmp_path: Path):
+    """Verify (1) GlobalExpertSlotPool(defer_allocation=True) registers both cold
+    and warm layers without allocating pinned slots until finalize_allocation(),
+    and (2) _run_breakable_slot_cache re-establishes provide_mxfp8(x_mxfp8) for
+    deferred shared_experts replay when no outer provide_mxfp8 context is active."""
+    from spark_ds41.expert_slots import ExpertDiskCache
+    from spark_ds41.tilelang.linear import provided_mxfp8
+    from spark_ds41.tilelang.moe_experts import _run_breakable_slot_cache
+
+    hidden = 256
+    intermediate = 128
+    topk = 2
+    total_slots = 12
+
+    w0 = _make_random_weights(12, hidden, intermediate, seed=7101)
+    w1 = _make_random_weights(12, hidden, intermediate, seed=7102)
+
+    ref_plan = MoeExpertsV41Plan(
+        12, topk, hidden, intermediate, swiglu_limit=7.0, out_dtype=torch.bfloat16
+    )
+    pool_plan = MoeExpertsV41Plan(
+        12,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    ref_plan.declare_kernels()
+    pool_plan.declare_kernels()
+    ref_w0 = ref_plan.prepare_weights(*w0)
+    ref_w1 = ref_plan.prepare_weights(*w1)
+
+    meta = ExpertPackMeta.from_plan(pool_plan)
+    disk_cache = ExpertDiskCache(tmp_path, min_free_bytes=0, chunk_experts=4)
+    # Pre-create layer 0 pack so we exercise warm + cold together under defer_allocation=True
+    p0_warm = tmp_path / "def_l0.bin"
+    pack_layer_experts(p0_warm, meta, *pool_plan.prepare_weights(*w0))
+    p1_cold = tmp_path / "def_l1.bin"
+
+    pool = GlobalExpertSlotPool(
+        meta,
+        total_slots=total_slots,
+        allocate_on_init=False,
+        defer_allocation=True,
+    )
+    bound_calls = [0]
+    try:
+        assert not pool._allocated
+        v0 = disk_cache.build_or_load_pooled_layer(
+            pool,
+            str(p0_warm),
+            meta,
+            pool_plan,
+            *w0,
+            initial_experts=[0, 1, 2],
+            initial_slot_count=3,
+        )
+        assert not pool._allocated
+        v1 = disk_cache.build_or_load_pooled_layer(
+            pool,
+            str(p1_cold),
+            meta,
+            pool_plan,
+            *w1,
+            initial_experts=[3, 4, 5],
+            initial_slot_count=3,
+        )
+        assert not pool._allocated
+        assert p1_cold.exists()
+        pool.add_on_allocated_callback(
+            lambda: bound_calls.__setitem__(0, bound_calls[0] + 1)
+        )
+        assert bound_calls[0] == 0
+
+        pool.finalize_allocation()
+        assert pool._allocated
+        assert bound_calls[0] == 1
+        assert all(int(v0.expert_to_slot_np[e]) >= 0 for e in (0, 1, 2))
+        assert all(int(v1.expert_to_slot_np[e]) >= 0 for e in (3, 4, 5))
+
+        rows = 4
+        x_bf16 = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        x_q = linear.cast_mxfp8(x_bf16)
+        ids = torch.tensor(
+            [[0, 6], [1, 7], [2, 8], [0, 1]], dtype=torch.int32, device="cuda"
+        )
+        tw = torch.softmax(
+            torch.randn(rows, topk, dtype=torch.float32, device="cuda"), dim=-1
+        )
+        shared_expected = (
+            torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda") * 0.25
+        )
+
+        seen_mxfp8 = [0]
+
+        class _FakeDeferredShared:
+            def __init__(self) -> None:
+                self._deferred_input = None
+                self._output = [None]
+                self._output_idx = 0
+
+            def run_deferred_now(self) -> torch.Tensor:
+                inp = self._deferred_input
+                self._deferred_input = None
+                assert inp is not None
+                # Must succeed via provide_mxfp8 inside _run_breakable_slot_cache!
+                mrows = provided_mxfp8(inp)
+                assert mrows.values.data_ptr() == x_q.values.data_ptr()
+                seen_mxfp8[0] += 1
+                self._output[self._output_idx] = shared_expected
+                return shared_expected
+
+        fake_se = _FakeDeferredShared()
+        out_ref = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        out_brk = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        ws = torch.empty(512 * 1024, dtype=torch.uint8, device="cuda")
+
+        ref_plan.run(x_q, ids, tw, ref_w0, out_ref, shared=shared_expected)
+        # Call _run_breakable_slot_cache WITHOUT an outer provide_mxfp8(x_q),
+        # matching post-capture BreakableCUDAGraph replay!
+        _run_breakable_slot_cache(
+            v0,
+            pool_plan,
+            (x_q.rows, x_q.values, x_q.scales),
+            ids,
+            tw,
+            out_brk,
+            ws,
+            None,
+            fake_se,
+            None,
+            x_bf16,
+        )
+        torch.cuda.synchronize()
+        assert seen_mxfp8[0] == 1
+        assert fake_se._deferred_input is None
+        assert fake_se._output[0] is None
+        assert torch.equal(out_ref, out_brk)
+
+        out_ref1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        out_v1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        ref_plan.run(x_q, ids, tw, ref_w1, out_ref1, shared=shared_expected)
+        v1.run(pool_plan, x_q, ids, tw, out_v1, shared=lambda: shared_expected)
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref1, out_v1)
+    finally:
+        disk_cache.close()
+        pool.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_piece_striped_bg_queue_zero_dup_promotion_and_stale_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify 2-tier piece-striped background queue, zero-duplicate demand
+    promotion of in-flight/queued predictions, and stale-prediction cancellation
+    with unstarted victim restoration."""
+    monkeypatch.setenv("SPARK_DS41F_READER_PIECE_BYTES", "8192")
+    monkeypatch.setenv("SPARK_DS41F_READER_PRED_CAP_BYTES", "8192")
+    monkeypatch.setenv("SPARK_DS41F_READER_LOW_BG_CAP_BYTES", "4096")
+
+    hidden = 256
+    intermediate = 192
+    topk = 2
+    total_slots = 6
+
+    w0 = _make_random_weights(12, hidden, intermediate, seed=8101)
+    w1 = _make_random_weights(12, hidden, intermediate, seed=8102)
+
+    ref_plan = MoeExpertsV41Plan(
+        12, topk, hidden, intermediate, swiglu_limit=7.0, out_dtype=torch.bfloat16
+    )
+    pool_plan = MoeExpertsV41Plan(
+        12,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    ref_plan.declare_kernels()
+    pool_plan.declare_kernels()
+    ref_w1 = ref_plan.prepare_weights(*w1)
+
+    meta = ExpertPackMeta.from_plan(pool_plan)
+    assert meta.w13_tiles_slot_bytes >= 16384  # >= 2 x 8 KiB pieces
+    p0 = pack_layer_experts(
+        tmp_path / "p_l0.pack", meta, *pool_plan.prepare_weights(*w0)
+    )
+    p1 = pack_layer_experts(
+        tmp_path / "p_l1.pack", meta, *pool_plan.prepare_weights(*w1)
+    )
+
+    pool = GlobalExpertSlotPool(meta, total_slots=total_slots)
+    try:
+        v0 = pool.register_layer(meta=meta, pack_path=p0)
+        v1 = pool.register_layer(meta=meta, pack_path=p1)
+        v0.preload_experts_from_disk([0, 1, 2])
+        v1.preload_experts_from_disk([3, 4, 5])
+        assert all(int(v1.expert_to_slot_np[e]) >= 0 for e in (3, 4, 5))
+
+        # Queue 3 predicted experts on v1 at current deadline; with PRED_CAP=8 KiB
+        # only the highest-prob prediction starts its first 8 KiB piece while the
+        # lower-prob predictions remain unstarted in bg_queue.
+        sub = v1.prefetch_async(
+            (),
+            max_prefetch=3,
+            exclude_view_id=0,
+            allow_behind_demand=True,
+            max_bg_inflight=6,
+            stream_synced=True,
+            ranked_with_probs=[(6, 0.96), (7, 0.88), (8, 0.80)],
+            target_step=pool.call_counter + 1,
+        )
+        assert sub == 3
+
+        # Now v1 actually routes [6] (promoted!) and [0] (true cold miss), NOT [7, 8]!
+        rows = 2
+        x_bf16 = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        x_q = linear.cast_mxfp8(x_bf16)
+        ids = torch.tensor([[6, 0], [0, 6]], dtype=torch.int32, device="cuda")
+        tw = torch.softmax(
+            torch.randn(rows, topk, dtype=torch.float32, device="cuda"), dim=-1
+        )
+        out_ref = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        out_got = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+
+        ref_plan.run(x_q, ids, tw, ref_w1, out_ref)
+        v1.run(pool_plan, x_q, ids, tw, out_got)
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref, out_got)
+
+        st = dict(pool._mod.stats(pool._reader))
+        # Stale predictions [7, 8] must have been cancelled/aborted (at least 1 unstarted!)
+        assert st["bg_cancelled_unstarted"] >= 1
+        assert (st["bg_cancelled_unstarted"] + st["bg_aborted_partial"]) >= 2
+        assert (7 not in [e for (_, e) in pool.bg_inflight_map])
+        assert (8 not in [e for (_, e) in pool.bg_inflight_map])
+    finally:
+        pool.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pre_staged_topk_zero_event_sync_lookahead_and_prefill_workspace(
+    tmp_path: Path,
+):
+    """Verify (1) pre-staged topk_ids + captured RouterLookaheadPredictor run
+    bit-exactly with zero event syncs and update empirical lookahead table, and
+    (2) TileLangExperts.workspace_shapes reserves prefill y_all bytes."""
+    from spark_ds41.expert_slots.cache import RouterLookaheadPredictor
+    from spark_ds41.tilelang.moe_experts import (
+        TileLangExperts,
+        _run_breakable_slot_cache,
+    )
+
+    hidden = 256
+    intermediate = 128
+    topk = 2
+    total_slots = 12
+
+    w0 = _make_random_weights(12, hidden, intermediate, seed=8201)
+    w1 = _make_random_weights(12, hidden, intermediate, seed=8202)
+    ref_plan = MoeExpertsV41Plan(
+        12, topk, hidden, intermediate, swiglu_limit=7.0, out_dtype=torch.bfloat16
+    )
+    pool_plan = MoeExpertsV41Plan(
+        12,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=7.0,
+        out_dtype=torch.bfloat16,
+        num_slots=total_slots,
+        narrow_codes=False,
+        slot_map=True,
+    )
+    ref_plan.declare_kernels()
+    pool_plan.declare_kernels()
+    ref_w0 = ref_plan.prepare_weights(*w0)
+    ref_w1 = ref_plan.prepare_weights(*w1)
+
+    meta = ExpertPackMeta.from_plan(pool_plan)
+    p0 = pack_layer_experts(
+        tmp_path / "ps_l0.pack", meta, *pool_plan.prepare_weights(*w0)
+    )
+    p1 = pack_layer_experts(
+        tmp_path / "ps_l1.pack", meta, *pool_plan.prepare_weights(*w1)
+    )
+
+    pool = GlobalExpertSlotPool(meta, total_slots=total_slots, prefill_protect_rows=8)
+    try:
+        v0 = pool.register_layer(meta=meta, pack_path=p0)
+        v1 = pool.register_layer(meta=meta, pack_path=p1)
+        v0.preload_experts_from_disk([0, 1, 2, 3])
+        v1.preload_experts_from_disk([0, 1, 2, 3])
+
+        gate_w = torch.randn(12, hidden, dtype=torch.bfloat16, device="cuda")
+        bias = torch.zeros(12, dtype=torch.float32, device="cuda")
+        pred = RouterLookaheadPredictor(gate_w, bias, top_k=4, max_rows=32)
+
+        rows = 3
+        x_bf16 = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        x_q = linear.cast_mxfp8(x_bf16)
+        ids0 = torch.tensor(
+            [[0, 1], [2, 3], [0, 2]], dtype=torch.int32, device="cuda"
+        )
+        ids1 = torch.tensor(
+            [[1, 4], [2, 5], [0, 3]], dtype=torch.int32, device="cuda"
+        )
+        tw = torch.softmax(
+            torch.randn(rows, topk, dtype=torch.float32, device="cuda"), dim=-1
+        )
+        out_ref0 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        out_got0 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        ws = torch.empty(512 * 1024, dtype=torch.uint8, device="cuda")
+
+        tot_before = float(pool._la_col_tot.sum())
+        assert v0.stage_topk_pre_sync_gpu(ids0) is True
+        la_rows = pred.enqueue_captured_gpu(x_bf16, max_pred_rows=8)
+        assert la_rows == rows
+
+        ref_plan.run(x_q, ids0, tw, ref_w0, out_ref0)
+        _run_breakable_slot_cache(
+            v0,
+            pool_plan,
+            (x_q.rows, x_q.values, x_q.scales),
+            ids0,
+            tw,
+            out_got0,
+            ws,
+            None,
+            None,
+            (pred, v1),
+            x_bf16,
+            1,
+            la_rows,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref0, out_got0)
+
+        out_ref1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        out_got1 = torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        ref_plan.run(x_q, ids1, tw, ref_w1, out_ref1)
+        v1.run(pool_plan, x_q, ids1, tw, out_got1)
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref1, out_got1)
+        assert float(pool._la_col_tot.sum()) > tot_before
+
+        # Check workspace_shapes prefill y_all reservation
+        from spark_ds41.tilelang import moe as _tl_moe
+
+        fake_exp = SimpleNamespace(
+            _plan=pool_plan,
+            _slot_cache=v0,
+            output_dtype=torch.bfloat16,
+            workspace_dtype=lambda dt: dt,
+        )
+        ws1, ws2, out_sh = TileLangExperts.workspace_shapes(
+            fake_exp,
+            M=64,
+            N=2 * intermediate,
+            K=hidden,
+            topk=topk,
+            global_num_experts=12,
+            local_num_experts=12,
+            expert_tokens_meta=None,
+            activation=None,
+        )
+        assert ws1 == (0,)
+        assert out_sh == (64, hidden)
+        base_b = _tl_moe.workspace_bytes(pool_plan.workspace_specs(64))
+        aligned_b = (base_b + 255) // 256 * 256
+        item_sz = torch.bfloat16.itemsize
+        expected_el = (aligned_b + 64 * topk * hidden * 2 + item_sz - 1) // item_sz
+        assert ws2 == (expected_el,)
+    finally:
+        pool.close()
