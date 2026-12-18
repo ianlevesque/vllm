@@ -147,7 +147,9 @@ def is_fused_allreduce_wide_residual_enabled(
         return False
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability()[0] < 10:
+    # The fused kernel is SM100-family only (MNNVL CuTe-DSL). Other
+    # CUDA devices (SM90, SM12x) take the plain all-reduce path.
+    if not current_platform.is_device_capability_family(100):
         return False
     return _cutedsl_deps_available()
 
