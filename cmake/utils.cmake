@@ -478,8 +478,12 @@ function(generate_cuda_sources NAME SCRIPT)
   set(_key "${_hash};${gen_ARGS}")
   string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
   if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
-    message(STATUS "${NAME} generation script has not changed, skipping generation.")
-    return()
+    # The cache key lives in the build directory but the generated
+    # sources land in the source tree: a persisted build dir over a
+    # fresh checkout (the fleet's BuildKit extension cache) would skip
+    # generation and compile against missing generated headers. The
+    # scripts take seconds; always regenerate.
+    message(STATUS "${NAME} generation script unchanged; regenerating anyway.")
   endif()
   set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
   list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
