@@ -36,7 +36,9 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("qwen4_moe", "qwen4_exp")
         // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
         // differences are model-side.
-        .alias_model_type("qwen2_5_vl", "qwen2_vl");
+        .alias_model_type("qwen2_5_vl", "qwen2_vl")
+        // GLM-5.4 ships GLM-5.3-Flash's vision tower and preprocessing unchanged.
+        .alias_model_type("glm_loop", "glm5_next");
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves.

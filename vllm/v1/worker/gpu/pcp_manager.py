@@ -188,13 +188,14 @@ class PCPManager:
             and model_config.architecture
             in (
                 "DeepseekV41ForCausalLM",
+                "GlmLoopForConditionalGeneration",
                 "KimiVLForConditionalGeneration",
                 "KimiK25ForConditionalGeneration",
             )
         ):
             raise NotImplementedError(
                 "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
-                "Kimi-VL, and Kimi-K2.5/K2.6."
+                "GLM-5.4, Kimi-VL, and Kimi-K2.5/K2.6."
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -211,6 +212,17 @@ class PCPManager:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
+        if (
+            is_sparse_mla
+            and parallel_config.decode_context_parallel_size == 1
+            and cudagraph_mode != CUDAGraphMode.NONE
+            and getattr(model_config.hf_text_config, "model_type", None)
+            not in ("deepseek_v32", "glm_moe_dsa", "glm_loop_text", "glm_loop")
+        ):
+            raise NotImplementedError(
+                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
+                "and GLM-5.2/5.3/5.4. Set -cc.cudagraph_mode=NONE."
+            )
         if (
             cudagraph_mode.has_full_cudagraphs()
             and not cudagraph_mode.separate_routine()
@@ -853,6 +865,12 @@ class PCPManager:
         if batch is not None:
             return batch, batch.is_padding
         return input_buffers, self.moe_is_padding(input_buffers.is_padding[:num_tokens])
+
+    def select_local_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's rows of `x` (one row per token of the global batch), in
+        the order of the partitioned batch."""
+        assert self._local_gather_idx is not None
+        return x.index_select(0, self._local_gather_idx)
 
     def prepare_draft_prefill(
         self, input_batch: InputBatch, input_ids: torch.Tensor
