@@ -585,14 +585,18 @@ class DeepSeekMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
 
 class GlmLoopModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_quantization_config(self):
+        from vllm.platforms import current_platform
+
         quant_cfg = super().get_quantization_config()
         if (
             quant_cfg is not None
             and quant_cfg.get("quant_method") == "mxfp8"
             and quant_cfg.get("weight_block_size") is not None
+            and current_platform.is_device_capability_family(100)
         ):
-            # The block-FP8 schema selects DeepGEMM and validates 1x32 scales.
-            # Plain MXFP8 metadata uses the native ModelOpt loader instead.
+            # The block-FP8 schema selects DeepGEMM and validates 1x32 scales
+            # on SM100. Non-SM100 platforms (e.g. SM120/SM121) lack DeepGEMM
+            # 1x32 block-FP8 GEMMs and use the native ModelOpt MXFP8 loader.
             quant_cfg = {**quant_cfg, "quant_method": "fp8"}
         return quant_cfg
 
