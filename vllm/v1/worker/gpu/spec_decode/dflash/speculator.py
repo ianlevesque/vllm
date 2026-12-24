@@ -161,6 +161,17 @@ class DFlashSpeculator(DraftModelSpeculator):
     def attn_vllm_config(self) -> VllmConfig:
         # The draft's attention differs from the target's in causality.
         config = super().attn_vllm_config
+        draft_parallel_config = self.speculative_config.draft_parallel_config
+        if (
+            draft_parallel_config is not None
+            and draft_parallel_config.tensor_parallel_size
+            != config.parallel_config.tensor_parallel_size
+        ):
+            sub_parallel = copy.copy(config.parallel_config)
+            sub_parallel.tensor_parallel_size = (
+                draft_parallel_config.tensor_parallel_size
+            )
+            config.parallel_config = sub_parallel
         config.attention_config = replace(
             config.attention_config,
             use_non_causal=self.requires_non_causal,

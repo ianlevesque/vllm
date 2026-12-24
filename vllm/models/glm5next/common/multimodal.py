@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 
 from vllm import _custom_ops as ops
@@ -259,6 +260,9 @@ class Glm5NextVisionBlock(nn.Module):
             norm_layer = partial(nn.LayerNorm, eps=1e-6)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
+        # Without SwiGLU clamping, deep blocks reach large activations where
+        # BF16 residual additions cancel mantissa bits; accumulate in FP32.
+        self.use_fp32_residual = swiglu_limit is None
         self.attn = Glm5NextVisionAttention(
             embed_dim=dim,
             num_heads=num_heads,
@@ -285,6 +289,31 @@ class Glm5NextVisionBlock(nn.Module):
         max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,  # Only used for FlashInfer
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_fp32_residual:
+            orig_dtype = x.dtype
+            residual = x.float() if residual is None else residual + x.float()
+            h = F.rms_norm(
+                residual,
+                (residual.shape[-1],),
+                self.norm1.weight.float(),
+                self.norm1.variance_epsilon,
+            ).to(orig_dtype)
+            attn_out = self.attn(
+                h,
+                cu_seqlens=cu_seqlens,
+                rotary_pos_emb_cos_sin=rotary_pos_emb_cos_sin,
+                rotary_positions=rotary_positions,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
+            residual = residual + attn_out.float()
+            h2 = F.rms_norm(
+                residual,
+                (residual.shape[-1],),
+                self.norm2.weight.float(),
+                self.norm2.variance_epsilon,
+            ).to(orig_dtype)
+            return self.mlp(h2), residual
         if residual is None:
             residual = x
             x = self.norm1(x)
@@ -430,6 +459,7 @@ class Glm5NextVisionTransformer(nn.Module):
             max_position=text_config.max_position_embeddings,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
+            dtype=torch.float32 if not use_swiglu_clamp else None,
         )
         self.blocks = nn.ModuleList(
             [
@@ -620,7 +650,16 @@ class Glm5NextVisionTransformer(nn.Module):
             )
 
         # adapter
-        x, _ = self.post_layernorm(x, residual)
+        if residual is not None and residual.dtype == torch.float32:
+            residual = residual + x.float()
+            x = F.rms_norm(
+                residual,
+                (residual.shape[-1],),
+                self.post_layernorm.weight.float(),
+                self.post_layernorm.variance_epsilon,
+            ).to(self.dtype)
+        else:
+            x, _ = self.post_layernorm(x, residual)
         x = x.view(-1, self.spatial_merge_size, self.spatial_merge_size, x.shape[-1])
         x = x.permute(0, 3, 1, 2)
         x = self.downsample(x).view(-1, self.out_hidden_size)
