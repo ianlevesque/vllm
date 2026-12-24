@@ -172,7 +172,9 @@ def _expand_quantization_exclusions(config, layout: GlmLoopLayout) -> None:
     if quant_config is None:
         return
     quant_config = deepcopy(quant_config)
-    layer_re = re.compile(r"^(model\.)?layers\.(\d+)(\..*)?$")
+    layer_re = re.compile(
+        r"^(model\.(?:language_model\.)?|language_model\.model\.)?layers\.(\d+)(\..*)?$"
+    )
     for key in ("ignored_layers", "modules_to_not_convert"):
         if not quant_config.get(key):
             continue
@@ -183,6 +185,9 @@ def _expand_quantization_exclusions(config, layout: GlmLoopLayout) -> None:
                 expanded.append(name)
                 continue
             prefix, physical, suffix = match.groups()
+            if int(physical) >= layout.physical_layers:
+                expanded.append(name)
+                continue
             for slot, source in enumerate(layout.effective_to_physical):
                 if source == int(physical):
                     expanded.append(f"{prefix or ''}layers.{slot}{suffix or ''}")

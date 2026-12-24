@@ -237,6 +237,21 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
             draft_quant_config = VllmConfig._get_quantization_config(
                 draft_model_config, vllm_config.load_config
             )
+            if getattr(draft_quant_config, "exclude_modules", None):
+                import re
+
+                mtp_start = draft_model_config.hf_config.num_hidden_layers
+                pat = re.compile(
+                    r"^(?:model\.(?:language_model\.)?|language_model\.model\.)?layers\.(\d+)(\..+)$"
+                )
+                normalized = list(draft_quant_config.exclude_modules)
+                for entry in list(draft_quant_config.exclude_modules):
+                    m = pat.match(entry)
+                    if m is not None and int(m.group(1)) >= mtp_start:
+                        idx, rest = m.group(1), m.group(2)
+                        normalized.append(f"model.layers.{idx}.mtp_block{rest}")
+                        normalized.append(f"model.layers.{idx}{rest}")
+                draft_quant_config.exclude_modules = list(dict.fromkeys(normalized))
         use_mxfp8_weights(draft_quant_config)
         # The drafter receives its own quant_config so physical MTP layer 78
         # never collides with expanded cycle-1 slot 78 in moe_nvfp4_layers.

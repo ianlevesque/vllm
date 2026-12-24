@@ -2138,6 +2138,8 @@ class GlmLoopAttention(DeepseekV32Attention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor | None,
         output: torch.Tensor,
+        layer_name: str | None = None,
+        *,
         rope_into: Callable[[torch.Tensor], None] | None = None,
         pregathered_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         pregathered_index_k: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -2171,11 +2173,25 @@ class GlmLoopAttention(DeepseekV32Attention):
                 sparse_mla.install(flashinfer)
                 with sparse_mla.single_bank():
                     _stock_sparse_indexer_and_attn(
-                        self, *args, kv_c, k_pe, ql_nope, mqa_q, output
+                        self,
+                        *args,
+                        kv_c,
+                        k_pe,
+                        ql_nope,
+                        mqa_q,
+                        output,
+                        layer_name or self.layer_name,
                     )
                 return
             _stock_sparse_indexer_and_attn(
-                self, *args, kv_c, k_pe, ql_nope, mqa_q, output
+                self,
+                *args,
+                kv_c,
+                k_pe,
+                ql_nope,
+                mqa_q,
+                output,
+                layer_name or self.layer_name,
             )
             return
 
@@ -2192,6 +2208,7 @@ class GlmLoopAttention(DeepseekV32Attention):
         if generic_kvp is not None:
             generic_kvp.acquire(self.layer_name)
         if attn_metadata is None:
+            self.reserve_profile_memory(output)
             output.zero_()
             if generic_kvp is not None:
                 generic_kvp.release(self.layer_name)
@@ -3067,6 +3084,8 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor | None,
         output: torch.Tensor,
+        layer_name: str | None = None,
+        *,
         rope_into: Callable[[torch.Tensor], None] | None = None,
         pregathered_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         pregathered_index_k: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -3129,6 +3148,7 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
                 # GlmLoop bypasses MLAAttention.forward during profile_run, so
                 # pre-plan prims_ts / NVFP4 workspaces before CUDA graph capture.
                 self.impl.reserve_workspace()
+            self.reserve_profile_memory(output)
             output.zero_()
             return None
         common_impl.prepare_for_batch(attn_metadata)
