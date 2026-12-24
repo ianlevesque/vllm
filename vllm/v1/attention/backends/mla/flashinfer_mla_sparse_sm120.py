@@ -20,6 +20,7 @@ from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
+    triton_filter_and_convert_dcp_index,
 )
 
 if TYPE_CHECKING:
@@ -142,13 +143,14 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         via_index_group: bool = False,
         layer: AttentionLayer | None = None,
         kv_layer: AttentionLayer | None = None,
+        dcp_sharded: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Attend one explicit `(kv_cache, logical_topk)` bank on SM120.
 
         Always returns natural-log (`base-e`) float32 LSE `[tokens, heads]` so
         outputs feed `glm_loop`'s `merge_banks` and `MLADCPManager` directly.
         """
-        del via_index_group, layer, kv_layer
+        del via_index_group
         if isinstance(q, tuple):
             q = torch.cat(q, dim=-1)
         topk_width = logical_topk.shape[-1]
@@ -164,22 +166,60 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_cache, attn_metadata.block_size
         )
-        topk_indices_physical = cast(
-            torch.Tensor,
-            triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[:num_actual_toks],
-                attn_metadata.block_table,
-                logical_topk[:num_actual_toks],
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk_width,
-            ),
-        )
+        if dcp_sharded is None:
+            # Infer from layer/kv_layer sliding_window when omitted:
+            # GlmLoopLaterCycleAttention keeps small SWA window caches replicated.
+            target_layer = kv_layer if kv_layer is not None else layer
+            is_replicated_window = (
+                target_layer is not None
+                and getattr(target_layer, "sliding_window", None) is not None
+            )
+            use_dcp = (
+                self.dcp_world_size > 1
+                and not attn_metadata.kv_gathered
+                and not is_replicated_window
+            )
+        else:
+            use_dcp = (
+                dcp_sharded
+                and self.dcp_world_size > 1
+                and not attn_metadata.kv_gathered
+            )
+        if use_dcp:
+            topk_indices_physical, seq_lens = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                triton_filter_and_convert_dcp_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    logical_topk[:num_actual_toks],
+                    dcp_size=self.dcp_world_size,
+                    dcp_rank=self.dcp_rank,
+                    cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_width,
+                    return_valid_counts=True,
+                ),
+            )
+        else:
+            topk_indices_physical, seq_lens = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                triton_convert_req_index_to_global_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    logical_topk[:num_actual_toks],
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_width,
+                    return_valid_counts=True,
+                ),
+            )
         out, lse = self._run_mqa_kernel(
             q,
             # The SM120 kernels are built for 64-row pages only.
             kv_rows.view(-1, 64, kv_rows.shape[-1]),
             topk_indices_physical,
+            seq_lens=seq_lens,
             return_lse=True,
         )
         assert lse is not None
@@ -197,11 +237,22 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
 
         num_actual_toks = q.shape[0]
         want_lse = self.dcp_world_size > 1
+        if num_actual_toks == 0:
+            out = q.new_empty((0, q.shape[1], self.kv_lora_rank), dtype=q.dtype)
+            lse = (
+                torch.empty((0, q.shape[1]), dtype=torch.float32, device=q.device)
+                if want_lse
+                else None
+            )
+            return out, lse
 
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[:num_actual_toks]
+        topk_indices = self.topk_indices_buffer[
+            attn_metadata.topk_start : attn_metadata.topk_start + num_actual_toks
+        ]
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
+            assert self.dcp_world_size == 1
             num_decode_tokens = attn_metadata.num_decode_tokens
             physical_kv_cache = index_group.physical_kv_cache(self.index_group_index)
             if (
@@ -282,22 +333,41 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
-        topk_indices_physical = cast(
-            torch.Tensor,
-            triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[:num_actual_toks],
-                attn_metadata.block_table,
-                topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk_indices.shape[1],
-            ),
-        )
+        if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
+            topk_indices_physical, seq_lens = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                triton_filter_and_convert_dcp_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    topk_indices,
+                    dcp_size=self.dcp_world_size,
+                    dcp_rank=self.dcp_rank,
+                    cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                    return_valid_counts=True,
+                ),
+            )
+        else:
+            topk_indices_physical = cast(
+                torch.Tensor,
+                triton_convert_req_index_to_global_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    topk_indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                ),
+            )
+            seq_lens = None
         return self._run_mqa_kernel(
             q,
             # The SM120 kernels are built for 64-row pages only.
             kv_rows.view(-1, 64, kv_rows.shape[-1]),
             topk_indices_physical,
+            seq_lens=seq_lens,
             return_lse=want_lse,
         )
 
@@ -307,17 +377,23 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
         *,
+        seq_lens: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        num_actual_toks, num_q_heads, _ = q.shape
+        num_actual_toks, input_heads, _ = q.shape
+        # The shared FlashInfer SM120 prefill path requires >= 8 heads; pad
+        # narrower queries before calling and slice back afterwards.
+        kernel_heads = max(8, input_heads)
+        if kernel_heads != input_heads:
+            q = torch.nn.functional.pad(q, (0, 0, 0, kernel_heads - input_heads))
 
         output = q.new_empty(
-            (num_actual_toks, num_q_heads, self.kv_lora_rank),
+            (num_actual_toks, kernel_heads, self.kv_lora_rank),
             dtype=q.dtype,
         )
         lse_out: torch.Tensor | None = (
             torch.empty(
-                (num_actual_toks, num_q_heads),
+                (num_actual_toks, kernel_heads),
                 dtype=torch.float32,
                 device=q.device,
             )
@@ -325,7 +401,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             else None
         )
         if num_actual_toks == 0:
-            return output, lse_out
+            return (
+                output[:, :input_heads].contiguous(),
+                lse_out[:, :input_heads].contiguous() if lse_out is not None else None,
+            )
 
         if self._workspace_buffer is None:
             self._workspace_buffer = _get_workspace_buffer(q.device)
@@ -348,6 +427,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             end = min(start + chunk_size, num_actual_toks)
             q_chunk = q[start:end]
             idx_chunk = topk_indices_physical[start:end]
+            seq_chunk = seq_lens[start:end] if seq_lens is not None else None
             out_chunk = output[start:end]
             lse_chunk = lse_out[start:end] if lse_out is not None else None
             kwargs = dict(
@@ -358,7 +438,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
                 block_tables=idx_chunk.unsqueeze(1),
-                seq_lens=None,
+                seq_lens=seq_chunk,
                 max_seq_len=sparse_capacity,
                 out=out_chunk.unsqueeze(1),
                 bmm1_scale=self.scale,
@@ -371,4 +451,15 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 kwargs["return_lse"] = True
                 kwargs["return_lse_base"] = "basee"
             flashinfer_trtllm_batch_decode_with_kv_cache_mla(**kwargs)
+        output = output[:, :input_heads].contiguous()
+        if lse_out is not None:
+            lse_out = lse_out[:, :input_heads].contiguous()
+        if seq_lens is not None:
+            # A DCP shard or all-(-1) row may own no selected tokens. Its
+            # kernel scratch is not a valid partial softmax; fill the neutral
+            # element for merge_banks and MLADCPManager.
+            empty_rows = seq_lens == 0
+            output.masked_fill_(empty_rows.view(-1, 1, 1), 0.0)
+            if lse_out is not None:
+                lse_out.masked_fill_(empty_rows.view(-1, 1), float("-inf"))
         return output, lse_out

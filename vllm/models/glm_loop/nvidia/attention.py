@@ -3223,6 +3223,7 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
                     via_index_group=False,
                     layer=self,
                     kv_layer=source_layer,
+                    dcp_sharded=True,
                 )
                 window_out, window_lse = self.impl.forward_sparse_bank(
                     self.loop_window_bank,
@@ -3232,6 +3233,7 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
                     attn_metadata,
                     via_index_group=False,
                     layer=self,
+                    dcp_sharded=(self.sliding_window is None),
                 )
                 merged_out, merged_lse = self._merge_rank0_window(
                     self.impl.dcp_rank,
