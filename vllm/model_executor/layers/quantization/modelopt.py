@@ -1330,13 +1330,41 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
         kv_cache_quant_algo: str | None,
         exclude_modules: list[str],
         moe_quant_algo: str | None = None,
+        moe_nvfp4_layers: list[int] | None = None,
+        moe_nvfp4_physical_layers: list[int] | None = None,
     ) -> None:
         super().__init__(exclude_modules)
         self.quant_method = "MXFP8"
         self.is_checkpoint_mxfp8_serialized = is_checkpoint_mxfp8_serialized
-        # MiniMax-M3.1 checkpoints keep MXFP8 linears but store routed experts
-        # as compressed-tensors NVFP4 (`moe_quant_algo: NVFP4`).
+        # MiniMax-M3.1 / GLM-5.4 checkpoints keep MXFP8 linears but store
+        # routed experts as compressed-tensors NVFP4 (`moe_quant_algo: NVFP4`),
+        # optionally scoped by `moe_nvfp4_layers`.
         self.moe_quant_algo = moe_quant_algo
+        self.moe_nvfp4_layers = (
+            {int(i) for i in moe_nvfp4_layers}
+            if moe_nvfp4_layers is not None
+            else None
+        )
+        self.moe_nvfp4_physical_layers = (
+            {int(i) for i in moe_nvfp4_physical_layers}
+            if moe_nvfp4_physical_layers is not None
+            else None
+        )
+
+    def is_moe_nvfp4_layer(self, prefix: str | None = None) -> bool:
+        if self.moe_quant_algo != "NVFP4":
+            return False
+        if prefix is None:
+            return True
+        if ".mtp_block." in prefix and self.moe_nvfp4_physical_layers is not None:
+            target_set = self.moe_nvfp4_physical_layers
+        else:
+            target_set = self.moe_nvfp4_layers
+        if target_set is None:
+            return True
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        return extract_layer_index(prefix) in target_set
 
         if not is_checkpoint_mxfp8_serialized:
             raise ValueError(
@@ -1375,8 +1403,8 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None
             if moe_quant_algo is not None and (
                 moe_quant_algo != "NVFP4"
-                or config.get("moe_quant_format") != "nvfp4-pack-quantized"
-                or config.get("group_size") != 16
+                or config.get("moe_quant_format") not in (None, "nvfp4-pack-quantized")
+                or config.get("group_size") not in (None, 16)
             ):
                 raise ValueError(
                     "Unsupported MXFP8 checkpoint MoE quantization: "
@@ -1395,6 +1423,10 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
                     "kv_cache_quant_algo": config.get("kv_cache_quant_algo"),
                     "exclude_modules": excluded,
                     "moe_quant_algo": moe_quant_algo,
+                    "moe_nvfp4_layers": config.get("moe_nvfp4_layers"),
+                    "moe_nvfp4_physical_layers": config.get(
+                        "moe_nvfp4_physical_layers"
+                    ),
                 },
             }
         return cast("ModelOptMxFp8Config", super().from_config(config))
@@ -1424,21 +1456,22 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
                     f"hf_quant_config.json: {missing_fields}"
                 )
 
+        qblock = original_config.get("quantization", {})
         return cls(
             is_checkpoint_mxfp8_serialized,
             kv_cache_quant_method,
             exclude_modules,
-            moe_quant_algo=original_config.get("quantization", {}).get(
-                "moe_quant_algo"
-            ),
+            moe_quant_algo=qblock.get("moe_quant_algo"),
+            moe_nvfp4_layers=qblock.get("moe_nvfp4_layers"),
+            moe_nvfp4_physical_layers=qblock.get("moe_nvfp4_physical_layers"),
         )
 
-    def routed_expert_weight_key(self) -> QuantKey:
+    def routed_expert_weight_key(self, prefix: str | None = None) -> QuantKey:
         """The weight format the routed experts are stored in.
 
         MXFP8, or NVFP4 (`moe_quant_algo: NVFP4`).
         """
-        if self.moe_quant_algo != "NVFP4":
+        if not self.is_moe_nvfp4_layer(prefix):
             return kMxfp8Static
         return kNvfp4Static
 
@@ -1446,7 +1479,7 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
         if (
-            self.moe_quant_algo == "NVFP4"
+            self.is_moe_nvfp4_layer(prefix)
             and isinstance(layer, RoutedExperts)
             and not self.is_layer_excluded(prefix)
         ):

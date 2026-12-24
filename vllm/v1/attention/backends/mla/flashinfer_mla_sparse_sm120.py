@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseMetadata,
     _get_workspace_buffer,
 )
+from vllm.v1.attention.backends.mla.flashmla_sparse import SparseMLABank
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
@@ -23,6 +24,12 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
+
+# FlashInfer SM120 v32 prefill (num_tokens > 64) only instantiates topk=2048,
+# whereas its decode kernel (num_tokens <= 64) accepts arbitrary topk widths
+# (e.g. GLM-5.4 cycle-1 window_bank topk=128).
+_SM120_DECODE_MAX_TOKENS = 64
+_SM120_PREFILL_TOPK = 2048
 
 
 def _kv_scale_format_for_model(model_type: str | None) -> str:
@@ -35,8 +42,11 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
-    # Opt in only when the model's sparse indices enforce the window.
-    supports_indexed_sliding_window = False
+    # GLM-5.4 enforces the sliding window through explicit loop_window_bank indices.
+    supports_indexed_sliding_window = True
+    supports_dcp = True
+    can_return_lse_for_decode = True
+    lse_base_on_e = True
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
@@ -117,6 +127,64 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         self.supports_quant_query_input = False
         self._workspace_buffer: torch.Tensor | None = None
 
+    def prepare_sparse_bank(self, topk_width: int) -> SparseMLABank:
+        """Prepare an explicit sparse bank descriptor for `forward_sparse_bank`."""
+        return SparseMLABank(topk_width=topk_width)
+
+    def forward_sparse_bank(
+        self,
+        bank: SparseMLABank,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        logical_topk: torch.Tensor,
+        attn_metadata: FlashInferMLASparseMetadata,
+        *,
+        via_index_group: bool = False,
+        layer: AttentionLayer | None = None,
+        kv_layer: AttentionLayer | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Attend one explicit `(kv_cache, logical_topk)` bank on SM120.
+
+        Always returns natural-log (`base-e`) float32 LSE `[tokens, heads]` so
+        outputs feed `glm_loop`'s `merge_banks` and `MLADCPManager` directly.
+        """
+        del via_index_group, layer, kv_layer
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        topk_width = logical_topk.shape[-1]
+        assert topk_width == bank.topk_width, (
+            f"bank built for top-k width {bank.topk_width}, got {topk_width}"
+        )
+        num_actual_toks = q.shape[0]
+        if num_actual_toks == 0:
+            out = q.new_empty((0, q.shape[1], self.kv_lora_rank), dtype=q.dtype)
+            lse = torch.empty((0, q.shape[1]), dtype=torch.float32, device=q.device)
+            return out, lse
+
+        kv_rows, block_stride_rows = flat_kv_row_view(
+            kv_cache, attn_metadata.block_size
+        )
+        topk_indices_physical = cast(
+            torch.Tensor,
+            triton_convert_req_index_to_global_index(
+                attn_metadata.req_id_per_token[:num_actual_toks],
+                attn_metadata.block_table,
+                logical_topk[:num_actual_toks],
+                BLOCK_SIZE=attn_metadata.block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk_width,
+            ),
+        )
+        out, lse = self._run_mqa_kernel(
+            q,
+            # The SM120 kernels are built for 64-row pages only.
+            kv_rows.view(-1, 64, kv_rows.shape[-1]),
+            topk_indices_physical,
+            return_lse=True,
+        )
+        assert lse is not None
+        return out, lse
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -128,6 +196,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             q = torch.cat(q, dim=-1)
 
         num_actual_toks = q.shape[0]
+        want_lse = self.dcp_world_size > 1
 
         assert self.topk_indices_buffer is not None
         topk_indices = self.topk_indices_buffer[:num_actual_toks]
@@ -149,12 +218,15 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                         return_valid_counts=False,
                     ),
                 )
-                return (
-                    self._run_mqa_kernel(q, physical_kv_cache, topk_indices_physical),
-                    None,
+                return self._run_mqa_kernel(
+                    q,
+                    physical_kv_cache,
+                    topk_indices_physical,
+                    return_lse=want_lse,
                 )
 
             outputs = []
+            lses = []
             if num_decode_tokens:
                 topk_indices_physical = cast(
                     torch.Tensor,
@@ -166,13 +238,15 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                         return_valid_counts=False,
                     ),
                 )
-                outputs.append(
-                    self._run_mqa_kernel(
-                        q[:num_decode_tokens],
-                        physical_kv_cache,
-                        topk_indices_physical,
-                    )
+                dec_out, dec_lse = self._run_mqa_kernel(
+                    q[:num_decode_tokens],
+                    physical_kv_cache,
+                    topk_indices_physical,
+                    return_lse=want_lse,
                 )
+                outputs.append(dec_out)
+                if dec_lse is not None:
+                    lses.append(dec_lse)
             prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
                 self.index_group_index,
                 kv_c_and_k_pe_cache,
@@ -188,15 +262,22 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                     NUM_TOPK_TOKENS=topk_indices.shape[1],
                 ),
             )
-            outputs.append(
-                self._run_mqa_kernel(
-                    q[num_decode_tokens:],
-                    prefill_cache,
-                    topk_indices_physical,
-                )
+            pre_out, pre_lse = self._run_mqa_kernel(
+                q[num_decode_tokens:],
+                prefill_cache,
+                topk_indices_physical,
+                return_lse=want_lse,
             )
+            outputs.append(pre_out)
+            if pre_lse is not None:
+                lses.append(pre_lse)
             output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
-            return output, None
+            lse = (
+                (torch.cat(lses) if len(lses) > 1 else lses[0])
+                if want_lse
+                else None
+            )
+            return output, lse
 
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
@@ -212,14 +293,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
             ),
         )
-        return (
-            self._run_mqa_kernel(
-                q,
-                # The SM120 kernels are built for 64-row pages only.
-                kv_rows.view(-1, 64, kv_rows.shape[-1]),
-                topk_indices_physical,
-            ),
-            None,
+        return self._run_mqa_kernel(
+            q,
+            # The SM120 kernels are built for 64-row pages only.
+            kv_rows.view(-1, 64, kv_rows.shape[-1]),
+            topk_indices_physical,
+            return_lse=want_lse,
         )
 
     def _run_mqa_kernel(
@@ -227,13 +306,26 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
-    ) -> torch.Tensor:
-        num_actual_toks = q.shape[0]
+        *,
+        return_lse: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        num_actual_toks, num_q_heads, _ = q.shape
 
         output = q.new_empty(
-            (num_actual_toks, self.num_heads, self.kv_lora_rank),
+            (num_actual_toks, num_q_heads, self.kv_lora_rank),
             dtype=q.dtype,
         )
+        lse_out: torch.Tensor | None = (
+            torch.empty(
+                (num_actual_toks, num_q_heads),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            if return_lse
+            else None
+        )
+        if num_actual_toks == 0:
+            return output, lse_out
 
         if self._workspace_buffer is None:
             self._workspace_buffer = _get_workspace_buffer(q.device)
@@ -243,20 +335,40 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
 
         sparse_capacity = topk_indices_physical.shape[1]
-        out = flashinfer_trtllm_batch_decode_with_kv_cache_mla(
-            query=q.unsqueeze(1),
-            kv_cache=kv_cache.view(torch.uint8).unsqueeze(1),
-            workspace_buffer=self._workspace_buffer,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            block_tables=topk_indices_physical.unsqueeze(1),
-            seq_lens=None,
-            max_seq_len=sparse_capacity,
-            out=output.unsqueeze(1),
-            bmm1_scale=self.scale,
-            bmm2_scale=1.0,
-            sparse_mla_top_k=sparse_capacity,
-            kv_scale_format=self.kv_scale_format,
+        kv_view = kv_cache.view(torch.uint8).unsqueeze(1)
+        # Keep non-2048 top-k widths (e.g. GLM-5.4 window=128) on the <=64-row
+        # SM120 decode kernel rather than hitting the topk=2048-only prefill grid.
+        chunk_size = (
+            _SM120_DECODE_MAX_TOKENS
+            if sparse_capacity != _SM120_PREFILL_TOPK
+            and num_actual_toks > _SM120_DECODE_MAX_TOKENS
+            else num_actual_toks
         )
-        return out.squeeze(1)
+        for start in range(0, num_actual_toks, chunk_size):
+            end = min(start + chunk_size, num_actual_toks)
+            q_chunk = q[start:end]
+            idx_chunk = topk_indices_physical[start:end]
+            out_chunk = output[start:end]
+            lse_chunk = lse_out[start:end] if lse_out is not None else None
+            kwargs = dict(
+                query=q_chunk.unsqueeze(1),
+                kv_cache=kv_view,
+                workspace_buffer=self._workspace_buffer,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                block_tables=idx_chunk.unsqueeze(1),
+                seq_lens=None,
+                max_seq_len=sparse_capacity,
+                out=out_chunk.unsqueeze(1),
+                bmm1_scale=self.scale,
+                bmm2_scale=1.0,
+                sparse_mla_top_k=sparse_capacity,
+                kv_scale_format=self.kv_scale_format,
+            )
+            if lse_chunk is not None:
+                kwargs["lse"] = lse_chunk
+                kwargs["return_lse"] = True
+                kwargs["return_lse_base"] = "basee"
+            flashinfer_trtllm_batch_decode_with_kv_cache_mla(**kwargs)
+        return output, lse_out

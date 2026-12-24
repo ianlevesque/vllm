@@ -187,6 +187,16 @@ def _expand_quantization_exclusions(config, layout: GlmLoopLayout) -> None:
                 if source == int(physical):
                     expanded.append(f"{prefix or ''}layers.{slot}{suffix or ''}")
         quant_config[key] = list(dict.fromkeys(expanded))
+    nvfp4_layers = quant_config.get("moe_nvfp4_layers")
+    if nvfp4_layers is not None:
+        phys_list = [int(i) for i in nvfp4_layers]
+        phys_set = set(phys_list)
+        quant_config["moe_nvfp4_physical_layers"] = phys_list
+        quant_config["moe_nvfp4_layers"] = [
+            slot
+            for slot, source in enumerate(layout.effective_to_physical)
+            if source in phys_set
+        ]
     config.quantization_config = quant_config
 
 

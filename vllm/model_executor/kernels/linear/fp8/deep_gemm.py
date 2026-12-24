@@ -64,6 +64,12 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
         if config.out_dtype != torch.bfloat16:
             return (False, "Supports only output dtype of bfloat16")
 
+        weight_group = config.weight_quant_key.scale.group_shape
+        if (
+            weight_group.row,
+            weight_group.col,
+        ) == (1, 32) and not current_platform.is_device_capability_family(100):
+            return (False, "DeepGEMM 1x32 MXFP8 requires SM100-family GPUs")
         act_quant_desc = config.activation_quant_key.scale
         if act_quant_desc.group_shape != GroupShape(1, 128):
             return (

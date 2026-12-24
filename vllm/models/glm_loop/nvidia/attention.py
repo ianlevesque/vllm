@@ -31,8 +31,8 @@ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-    DeepGemmFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+    DeepGemmFp8BlockLinearKernel,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -75,6 +75,9 @@ from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseImpl,
+)
+from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+    FlashInferMLASparseSM120Impl,
 )
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
     MIN_HEADS_FOR_BF16_PREFILL,
@@ -155,7 +158,7 @@ def _prequantized_kernel(layer: torch.nn.Module) -> Any:
     kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
     if (
         current_platform.is_device_capability_family(100)
-        and isinstance(kernel, DeepGemmFp8BlockScaledMMKernel)
+        and isinstance(kernel, DeepGemmFp8BlockLinearKernel)
         and kernel.is_deep_gemm_supported
         and kernel.use_deep_gemm_e8m0
         and kernel.apply_input_quant
@@ -1027,7 +1030,9 @@ class GlmLoopAttention(DeepseekV32Attention):
                 gemv.use(indexer.wq_b, "prequant")
         if has_indexer and current_platform.is_device_capability_family(100):
             set_cooperative_override(_decode_topk_override(self._vllm_config))
-        if isinstance(self.impl, FlashInferMLASparseImpl):
+        if isinstance(
+            self.impl, (FlashInferMLASparseImpl, FlashInferMLASparseSM120Impl)
+        ):
             return
         # Everything below configures FlashMLA head-padding and paired prefill.
         impl = cast(FlashMLASparseImpl, self.impl)
@@ -1298,7 +1303,9 @@ class GlmLoopAttention(DeepseekV32Attention):
         # collectives in the same order (indexer K then MLA latent) even when
         # dual-chunk load balancing gives ranks different max seq lens (so one
         # rank runs dense MHA while another runs sparse attention).
-        if isinstance(self.impl, FlashInferMLASparseImpl):
+        if isinstance(self.impl, FlashInferMLASparseSM120Impl):
+            can_pregather = True
+        elif isinstance(self.impl, FlashInferMLASparseImpl):
             can_pregather = (
                 isinstance(self, GlmLoopLaterCycleAttention) or not self.impl.use_shardq
             )
@@ -2854,7 +2861,12 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
                 "and a window divisible by 64."
             )
         # One bank per top-k width; see SparseMLABank.
-        impl = cast(FlashMLASparseImpl | FlashInferMLASparseImpl, self.impl)
+        impl = cast(
+            FlashMLASparseImpl
+            | FlashInferMLASparseImpl
+            | FlashInferMLASparseSM120Impl,
+            self.impl,
+        )
         self.loop_prefix_bank = impl.prepare_sparse_bank(topk_indices_buffer.shape[-1])
         self.loop_window_bank = impl.prepare_sparse_bank(window)
         # Decode steps on the FlashInfer fp8_e4m3 cache or FlashMLA's nvfp4_ds_mla
@@ -3168,6 +3180,74 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
             source_kv_cache = shards.prefix_cache(
                 self.loop_source_layer_name, self.layer_name
             )
+
+        if isinstance(self.impl, FlashInferMLASparseSM120Impl):
+            assert rope_into is None
+            assert self.impl.topk_indices_buffer is not None
+            if mqa_q is None:
+                q = ql_nope[:num_actual]
+            else:
+                q = torch.cat([ql_nope[:num_actual], mqa_q[:num_actual]], dim=-1)
+            topk = self.impl.topk_indices_buffer[:num_actual]
+            window_ids = self._step_window_indices(attn_metadata)
+            if self.impl.dcp_world_size > 1:
+                assert self.dcp_manager is not None
+                assert self.dcp_manager.query_gather is not None
+                q = self.dcp_manager.query_gather(q)
+                prefix_out, prefix_lse = self.impl.forward_sparse_bank(
+                    self.loop_prefix_bank,
+                    q,
+                    source_kv_cache,
+                    topk,
+                    source_metadata,
+                    via_index_group=False,
+                    layer=self,
+                    kv_layer=source_layer,
+                )
+                window_out, window_lse = self.impl.forward_sparse_bank(
+                    self.loop_window_bank,
+                    q,
+                    kv_cache,
+                    window_ids,
+                    attn_metadata,
+                    via_index_group=False,
+                    layer=self,
+                )
+                merged_out, merged_lse = self._merge_rank0_window(
+                    self.impl.dcp_rank,
+                    prefix_out,
+                    prefix_lse,
+                    window_out,
+                    window_lse,
+                )
+                attn_out = self.dcp_manager.combine(
+                    merged_out, merged_lse, seq_lens=None, query_start_loc=None
+                )
+                self._project_values(attn_out, output, num_actual)
+                return num_actual
+            prefix_out, prefix_lse = self.impl.forward_sparse_bank(
+                self.loop_prefix_bank,
+                q,
+                source_kv_cache,
+                topk,
+                source_metadata,
+                via_index_group=False,
+                layer=self,
+                kv_layer=source_layer,
+            )
+            window_out, window_lse = self.impl.forward_sparse_bank(
+                self.loop_window_bank,
+                q,
+                kv_cache,
+                window_ids,
+                attn_metadata,
+                via_index_group=False,
+                layer=self,
+            )
+            self._merge_and_project_banks(
+                prefix_out, prefix_lse, window_out, window_lse, output, num_actual
+            )
+            return num_actual
 
         if isinstance(self.impl, FlashInferMLASparseImpl):
             assert rope_into is None and mqa_q is not None

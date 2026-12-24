@@ -119,7 +119,7 @@ def get_checkpoint_quant_keys(
         if quant_config.is_layer_excluded(prefix):
             return None, None
         if issubclass(layer_type, RoutedExperts):
-            return quant_config.routed_expert_weight_key(), None
+            return quant_config.routed_expert_weight_key(prefix), None
         return kMxfp8Static, None
     raise NotImplementedError(
         f"Cannot determine the checkpoint format of {type(quant_config).__name__}."
@@ -425,7 +425,7 @@ def is_shared_expert_quant_fse_compatible(
         # only when the routed experts are MXFP8 too (not NVFP4-routed hybrids).
         if (
             not expert_excluded
-            and quant_config.routed_expert_weight_key() != kMxfp8Static
+            and quant_config.routed_expert_weight_key(shared_expert_prefix) != kMxfp8Static
         ):
             return (
                 False,

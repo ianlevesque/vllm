@@ -52,7 +52,7 @@ impl Glm5NextChatRenderer {
     pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
         Ok(Arc::new(
             Self::new(ctx.default_chat_template_kwargs)
-                .with_multimodal(ctx.model_type == GLM5_NEXT_MODEL_TYPE)
+                .with_multimodal(matches!(ctx.model_type, GLM5_NEXT_MODEL_TYPE | "glm_loop"))
                 .with_tokenizer(ctx.tokenizer)?,
         ))
     }

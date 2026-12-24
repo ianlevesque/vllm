@@ -870,7 +870,21 @@ class SpeculativeConfig:
             )
             quantization_config = getattr(hf_config, "quantization_config", None)
             if quantization_config is not None:
-                text_config.quantization_config = copy.deepcopy(quantization_config)
+                qcfg = copy.deepcopy(quantization_config)
+                mtp_start = text_config.num_hidden_layers
+                phys_layers = qcfg.get(
+                    "moe_nvfp4_physical_layers", qcfg.get("moe_nvfp4_layers")
+                )
+                if phys_layers is not None:
+                    mtp_nvfp4 = [int(i) for i in phys_layers if int(i) >= mtp_start]
+                    if mtp_nvfp4:
+                        qcfg["moe_nvfp4_layers"] = mtp_nvfp4
+                        qcfg["moe_nvfp4_physical_layers"] = mtp_nvfp4
+                    else:
+                        qcfg.pop("moe_quant_algo", None)
+                        qcfg.pop("moe_nvfp4_layers", None)
+                        qcfg.pop("moe_nvfp4_physical_layers", None)
+                text_config.quantization_config = qcfg
             text_config.model_type = "glm_loop_mtp"
             text_config.update(
                 {"n_predict": n_predict, "architectures": ["GlmLoopMTPModel"]}

@@ -258,19 +258,24 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
         # to FLASHMLA_SPARSE; nvfp4_ds_mla works on both.
         attention_config = vllm_config.attention_config
         if attention_config.backend is None:
-            attention_config.backend = (
-                AttentionBackendEnum.FLASHINFER_MLA_SPARSE
-                if requested_cache_dtype in ("fp8", "fp8_e4m3")
-                else AttentionBackendEnum.FLASHMLA_SPARSE
-            )
+            if current_platform.is_device_capability_family(120):
+                attention_config.backend = (
+                    AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120
+                )
+            elif requested_cache_dtype in ("fp8", "fp8_e4m3"):
+                attention_config.backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
+            else:
+                attention_config.backend = AttentionBackendEnum.FLASHMLA_SPARSE
         elif attention_config.backend not in (
             AttentionBackendEnum.FLASHMLA_SPARSE,
             AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
         ):
             reject(
                 "--attention-backend",
                 attention_config.backend.name,
-                "Loop attention requires FLASHMLA_SPARSE or FLASHINFER_MLA_SPARSE",
+                "Loop attention requires FLASHMLA_SPARSE, FLASHINFER_MLA_SPARSE, "
+                "or FLASHINFER_MLA_SPARSE_SM120",
             )
         # Every token runs the sparse MQA path: the continuous FP8 KV scales
         # (see GlmLoopAttention) are written and read only there.
@@ -291,6 +296,29 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
         is_flashinfer = (
             attention_config.backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE
         )
+        is_flashinfer_sm120 = (
+            attention_config.backend
+            is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120
+        )
+        if is_flashinfer_sm120 and cache_config.cache_dtype in (
+            "auto",
+            "fp8",
+            "fp8_e4m3",
+        ):
+            if requested_cache_dtype == "auto":
+                cache_config.cache_dtype = "fp8_ds_mla"
+            else:
+                reject(
+                    "--kv-cache-dtype",
+                    cache_config.cache_dtype,
+                    "FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla KV cache",
+                )
+        if is_flashinfer_sm120 and cache_config.cache_dtype != "fp8_ds_mla":
+            reject(
+                "--kv-cache-dtype",
+                cache_config.cache_dtype,
+                "GLM LoopLM FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla",
+            )
         if cache_config.cache_dtype in ("fp8", "fp8_e4m3") and not is_flashinfer:
             if requested_cache_dtype == "auto":
                 cache_config.cache_dtype = "fp8_ds_mla"

@@ -18,7 +18,7 @@ from vllm.model_executor.layers.fused_embed_norm import fused_embed_eh_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.nvidia.mtp import (
     DeepseekV32MTP,
     DeepseekV32MultiTokenPredictor,
@@ -232,10 +232,20 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         draft_model_config = speculative_config.draft_model_config
-        use_mxfp8_weights(vllm_config.quant_config)
-        # The drafter receives the target config, whose loop layers are expanded.
+        draft_quant_config = vllm_config.quant_config
+        if getattr(draft_model_config.hf_config, "quantization_config", None) is not None:
+            draft_quant_config = VllmConfig._get_quantization_config(
+                draft_model_config, vllm_config.load_config
+            )
+        use_mxfp8_weights(draft_quant_config)
+        # The drafter receives its own quant_config so physical MTP layer 78
+        # never collides with expanded cycle-1 slot 78 in moe_nvfp4_layers.
         super().__init__(
-            vllm_config=replace(vllm_config, model_config=draft_model_config),
+            vllm_config=replace(
+                vllm_config,
+                model_config=draft_model_config,
+                quant_config=draft_quant_config,
+            ),
             prefix=prefix,
         )
 

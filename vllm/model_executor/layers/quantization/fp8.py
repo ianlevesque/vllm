@@ -104,6 +104,8 @@ class Fp8Config(QuantizationConfig):
         store_dtype: str | None = None,
         scale_fmt: str | None = None,
         moe_quant_algo: str | None = None,
+        moe_nvfp4_layers: list[int] | None = None,
+        moe_nvfp4_physical_layers: list[int] | None = None,
     ) -> None:
         super().__init__()
 
@@ -114,6 +116,16 @@ class Fp8Config(QuantizationConfig):
             raise ValueError(
                 f"Unsupported moe_quant_algo {moe_quant_algo!r} for fp8 checkpoints"
             )
+        self.moe_nvfp4_layers = (
+            {int(i) for i in moe_nvfp4_layers}
+            if moe_nvfp4_layers is not None
+            else None
+        )
+        self.moe_nvfp4_physical_layers = (
+            {int(i) for i in moe_nvfp4_physical_layers}
+            if moe_nvfp4_physical_layers is not None
+            else None
+        )
 
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         if not is_checkpoint_fp8_serialized:
@@ -180,6 +192,10 @@ class Fp8Config(QuantizationConfig):
             config, ["store_dtype", "expert_dtype"], None
         )
         moe_quant_algo = cls.get_from_keys_or(config, ["moe_quant_algo"], None)
+        moe_nvfp4_layers = cls.get_from_keys_or(config, ["moe_nvfp4_layers"], None)
+        moe_nvfp4_physical_layers = cls.get_from_keys_or(
+            config, ["moe_nvfp4_physical_layers"], None
+        )
         if not ignored_layers:
             ignored_layers = cls.get_from_keys_or(
                 config, ["modules_to_not_convert"], None
@@ -192,6 +208,8 @@ class Fp8Config(QuantizationConfig):
             store_dtype=store_dtype,
             scale_fmt=cls.get_from_keys_or(config, ["scale_fmt"], None),
             moe_quant_algo=moe_quant_algo,
+            moe_nvfp4_layers=moe_nvfp4_layers,
+            moe_nvfp4_physical_layers=moe_nvfp4_physical_layers,
         )
 
     def get_quant_method(
@@ -214,7 +232,19 @@ class Fp8Config(QuantizationConfig):
                 match_mode=self.ignored_layers_match_mode,
             ):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
-            if self.moe_quant_algo == "NVFP4":
+            use_nvfp4_moe = self.moe_quant_algo == "NVFP4"
+            if use_nvfp4_moe:
+                tset = (
+                    self.moe_nvfp4_physical_layers
+                    if ".mtp_block." in prefix
+                    and self.moe_nvfp4_physical_layers is not None
+                    else self.moe_nvfp4_layers
+                )
+                if tset is not None:
+                    from vllm.model_executor.models.utils import extract_layer_index
+
+                    use_nvfp4_moe = extract_layer_index(prefix) in tset
+            if use_nvfp4_moe:
                 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
                     CompressedTensorsW4A4Nvfp4MoEMethod,
                 )

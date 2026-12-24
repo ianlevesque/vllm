@@ -134,13 +134,14 @@ def select_mxfp8_moe_backend(
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         backend = _BACKEND_NAME_MAP.get(runner_backend)
-        if backend is None:
+        if backend is not None:
+            return backend, _select_kernel_cls(backend, config)
+        if runner_backend not in ("flashinfer_cutlass", "b12x", "flashinfer_b12x", "cutlass"):
             raise ValueError(
                 f"moe_backend='{runner_backend}' is not supported for "
                 f"MXFP8 MoE. Expected one of "
                 f"{list(_BACKEND_NAME_MAP.keys())}."
             )
-        return backend, _select_kernel_cls(backend, config)
 
     # Auto-select: pick the first supported backend.
     backends = prioritize_humming(list(_SUPPORTED_BACKENDS))
