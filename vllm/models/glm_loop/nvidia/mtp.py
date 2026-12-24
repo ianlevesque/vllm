@@ -237,6 +237,11 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
             draft_quant_config = VllmConfig._get_quantization_config(
                 draft_model_config, vllm_config.load_config
             )
+            if draft_quant_config is not None:
+                draft_quant_config.packed_modules_mapping = {
+                    "gate_up_proj": ["gate_proj", "up_proj"],
+                    "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+                }
             if getattr(draft_quant_config, "exclude_modules", None):
                 import re
 

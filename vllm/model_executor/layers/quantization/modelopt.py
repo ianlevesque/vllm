@@ -1336,6 +1336,12 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
         super().__init__(exclude_modules)
         self.quant_method = "MXFP8"
         self.is_checkpoint_mxfp8_serialized = is_checkpoint_mxfp8_serialized
+        if not is_checkpoint_mxfp8_serialized:
+            raise ValueError(
+                "MXFP8 quantization requires a serialized checkpoint. "
+                "Dynamic quantization is not supported."
+            )
+        self.kv_cache_quant_algo = kv_cache_quant_algo
         # MiniMax-M3.1 / GLM-5.4 checkpoints keep MXFP8 linears but store
         # routed experts as compressed-tensors NVFP4 (`moe_quant_algo: NVFP4`),
         # optionally scoped by `moe_nvfp4_layers`.
@@ -1362,17 +1368,17 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             target_set = self.moe_nvfp4_layers
         if target_set is None:
             return True
+        import re
+
+        m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
+        if m is not None:
+            return int(m.group(1)) in target_set
         from vllm.model_executor.models.utils import extract_layer_index
 
-        return extract_layer_index(prefix) in target_set
-
-        if not is_checkpoint_mxfp8_serialized:
-            raise ValueError(
-                "MXFP8 quantization requires a serialized checkpoint. "
-                "Dynamic quantization is not supported."
-            )
-
-        self.kv_cache_quant_algo = kv_cache_quant_algo
+        try:
+            return extract_layer_index(prefix) in target_set
+        except AssertionError:
+            return False
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt_mxfp8"
@@ -1479,8 +1485,8 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
         if (
-            self.is_moe_nvfp4_layer(prefix)
-            and isinstance(layer, RoutedExperts)
+            isinstance(layer, RoutedExperts)
+            and self.is_moe_nvfp4_layer(prefix)
             and not self.is_layer_excluded(prefix)
         ):
             from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
