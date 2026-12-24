@@ -193,7 +193,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         layer_index = super().register_layer()
         if self.prefill_stream is None:
             self.prefill_stream = torch.Stream(device=self.logical_topk_indices.device)
-        if kv_cache_dtype == "fp8_ds_mla":
+        if kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
             kv_dtype = torch.uint8
         else:
             from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype

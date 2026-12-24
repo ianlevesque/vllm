@@ -85,10 +85,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 "FLASHINFER_MLA_SPARSE_SM120 only supports decoder self-attention"
             )
 
-        if kv_cache_dtype != "fp8_ds_mla":
+        if kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla"):
             raise NotImplementedError(
                 "FLASHINFER_MLA_SPARSE_SM120 requires the packed fp8_ds_mla "
-                f"KV cache layout; got kv_cache_dtype={kv_cache_dtype!r}."
+                f"or nvfp4_ds_mla KV cache layout; got kv_cache_dtype={kv_cache_dtype!r}."
             )
 
         topk_indices_buffer = mla_args.pop("topk_indices_buffer", None)
@@ -114,7 +114,11 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             model_type = getattr(
                 vllm_config.model_config.hf_text_config, "model_type", None
             )
-        self.kv_scale_format = _kv_scale_format_for_model(model_type)
+        self.kv_scale_format = (
+            "nvfp4_ds_mla"
+            if kv_cache_dtype == "nvfp4_ds_mla"
+            else _kv_scale_format_for_model(model_type)
+        )
 
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
 

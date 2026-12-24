@@ -791,8 +791,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/fp4/mxfp4_experts_quant.cu"
       "csrc/quantization/fp4/mxfp4_blockwise_moe_kernel.cu"
       "csrc/nvfp4_kv_cache_kernels.cu"
-      "csrc/nvfp4_ds_mla_cache_kernels.cu"
     DEFINES ENABLE_NVFP4_SM100=1 ENABLE_CUTLASS_MOE_SM100=1
+  )
+
+  optional_cuda_sources(nvfp4_ds_mla_cache
+    ARCHS ${SM100_ARCHS} ${SM120_ARCHS}
+    SRCS "csrc/nvfp4_ds_mla_cache_kernels.cu"
+    DEFINES ENABLE_NVFP4_DS_MLA_CACHE=1
   )
 
   optional_cuda_sources(w4a8

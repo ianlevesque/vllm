@@ -1003,7 +1003,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     indexer is not None,
                     vllm_config if sliding_window is None else None,
                     row_width=(
-                        self.get_fp8_ds_mla_row_bytes()
+                        352
+                        if kv_cache_dtype == "nvfp4_ds_mla"
+                        else self.get_fp8_ds_mla_row_bytes()
                         if kv_cache_dtype == "fp8_ds_mla"
                         else head_size
                     ),

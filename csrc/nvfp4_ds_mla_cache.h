@@ -10,8 +10,8 @@
 // for the arch-conditional Blackwell targets their e2m1 conversions require;
 // these declarations are what keeps cache_kernels.cu generic.
 //
-// Only defined when the build has an SM100 target (-DENABLE_NVFP4_SM100=1);
-// callers must guard on the same macro.
+// Only defined when the build has an SM100 or SM120 target
+// (-DENABLE_NVFP4_DS_MLA_CACHE=1); callers must guard on the same macro.
 namespace vllm {
 
 // concat_and_cache_mla for the nvfp4_ds_mla layout (scale == nullptr), or for

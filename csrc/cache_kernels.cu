@@ -7,7 +7,7 @@
 #include "quantization/vectorization_utils.cuh"
 #include "concat_mla_q.cuh"
 
-#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_DS_MLA_CACHE) && ENABLE_NVFP4_DS_MLA_CACHE
   #include "nvfp4_ds_mla_cache.h"
 #endif
 
@@ -1126,11 +1126,11 @@ void concat_and_cache_mla(
                                CALL_CONCAT_AND_CACHE_DS_MLA);
   } else if (is_nvfp4_mla) {
     // The kernels live in nvfp4_ds_mla_cache_kernels.cu, which is only built
-    // when the target list contains an SM100 arch.
-#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+    // when the target list contains an SM100 or SM120 arch.
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_DS_MLA_CACHE) && ENABLE_NVFP4_DS_MLA_CACHE
     const cudaDeviceProp* props = get_device_prop();
-    STD_TORCH_CHECK(props->major == 10, kv_cache_dtype,
-                    " KV cache requires SM100 (Blackwell); got SM",
+    STD_TORCH_CHECK(props->major == 10 || props->major == 12, kv_cache_dtype,
+                    " KV cache requires SM100 or SM120 (Blackwell); got SM",
                     props->major, props->minor);
     vllm::launch_concat_and_cache_nvfp4_ds_mla(
         kv_c.data_ptr(), k_pe.data_ptr(), kv_cache.data_ptr(),
@@ -1140,8 +1140,8 @@ void concat_and_cache_mla(
         num_tokens, stream);
 #else
     STD_TORCH_CHECK(false, "the ", kv_cache_dtype,
-                    " kv-cache format requires a CUDA build targeting SM100 "
-                    "(Blackwell)");
+                    " kv-cache format requires a CUDA build targeting "
+                    "SM100/SM120 (Blackwell)");
 #endif
   } else {
     dim3 grid(num_tokens);
@@ -1994,16 +1994,16 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
     const std::string& kv_cache_dtype,
     std::optional<torch::stable::Tensor> scale) {  // [1] k_scale for "nvfp4"
   // The kernel lives in nvfp4_ds_mla_cache_kernels.cu, which is only built when
-  // the target list contains an SM100 arch.
-#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+  // the target list contains an SM100 or SM120 arch.
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_DS_MLA_CACHE) && ENABLE_NVFP4_DS_MLA_CACHE
   torch::stable::accelerator::DeviceGuard device_guard(
       src_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
 
   const cudaDeviceProp* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 10, kv_cache_dtype,
-                  " KV cache requires SM100 (Blackwell); got SM", props->major,
-                  props->minor);
+  STD_TORCH_CHECK(props->major == 10 || props->major == 12, kv_cache_dtype,
+                  " KV cache requires SM100 or SM120 (Blackwell); got SM",
+                  props->major, props->minor);
 
   const float* scale_ptr = nullptr;
   if (kv_cache_dtype == "nvfp4") {

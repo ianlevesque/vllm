@@ -811,7 +811,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             query_dtype = (
                 current_platform.fp8_dtype()
                 if is_quantized_kv_cache(self.kv_cache_dtype)
-                and self.kv_cache_dtype != "fp8_ds_mla"
+                and self.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
                 and self.impl.supports_quant_query_input
                 else dtype
             )
@@ -2896,7 +2896,11 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         )
 
         # The fp8_ds_mla and nvfp4 context gathers always dequantize to BF16.
-        bf16_workspace = vllm_config.cache_config.cache_dtype in ("fp8_ds_mla", "nvfp4")
+        bf16_workspace = vllm_config.cache_config.cache_dtype in (
+            "fp8_ds_mla",
+            "nvfp4",
+            "nvfp4_ds_mla",
+        )
         self.dcp_manager: MLADCPManager | None = None
         if self.dcp_world_size > 1:
             # Note(hc): The local kvcache is incomplete when DCP is triggered,

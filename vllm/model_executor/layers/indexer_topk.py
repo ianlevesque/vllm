@@ -292,7 +292,10 @@ class SparseIndexerTopk(torch.nn.Module):
         self._has_flashinfer_topk = has_flashinfer()
         self._has_flashinfer_gvr2 = (
             self._is_cuda
-            and current_platform.is_device_capability_family(100)
+            and (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
             and has_flashinfer_topk_varlen_gvr2()
         )
         self._cooperative_capable = self._is_cuda and (
@@ -368,8 +371,11 @@ class SparseIndexerTopk(torch.nn.Module):
         elif self._backend == "flashinfer_gvr2":
             if not self._is_cuda:
                 failures.append("requires a CUDA platform")
-            elif not current_platform.is_device_capability_family(100):
-                failures.append("requires the SM100 device family")
+            elif not (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            ):
+                failures.append("requires the SM100 or SM120 device family")
             elif not self._has_flashinfer_gvr2:
                 failures.append("flashinfer.top_k_varlen has no gvr_2 backend")
             failures += self._gvr2_constraints(logits, topk_tokens)
