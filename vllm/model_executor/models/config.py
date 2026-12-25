@@ -311,13 +311,16 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                 reject(
                     "--kv-cache-dtype",
                     cache_config.cache_dtype,
-                    "FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla KV cache",
+                    "FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla or nvfp4_ds_mla KV cache",
                 )
-        if is_flashinfer_sm120 and cache_config.cache_dtype != "fp8_ds_mla":
+        if is_flashinfer_sm120 and cache_config.cache_dtype not in (
+            "fp8_ds_mla",
+            "nvfp4_ds_mla",
+        ):
             reject(
                 "--kv-cache-dtype",
                 cache_config.cache_dtype,
-                "GLM LoopLM FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla",
+                "GLM LoopLM FLASHINFER_MLA_SPARSE_SM120 requires fp8_ds_mla or nvfp4_ds_mla",
             )
         if cache_config.cache_dtype in ("fp8", "fp8_e4m3") and not is_flashinfer:
             if requested_cache_dtype == "auto":
