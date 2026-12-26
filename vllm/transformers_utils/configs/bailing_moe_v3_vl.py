@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from transformers.configuration_utils import PreTrainedConfig
@@ -336,8 +337,108 @@ class BailingMoeV3VLConfig(PreTrainedConfig):
         )
 
 
+def get_bailing_v3_dspark_config(
+    hf_config: PreTrainedConfig,
+) -> PreTrainedConfig:
+    """Unwrap a Bailing V3 namespaced DSpark bundle into a draft text config."""
+    dspark = getattr(hf_config, "dspark_config", None)
+    if not isinstance(dspark, dict):
+        raise ValueError("Ling DSpark bundle requires a dict dspark_config")
+    dspark = copy.deepcopy(dspark)
+    text_source = getattr(hf_config, "text_config", hf_config)
+    target_depth = int(text_source.num_hidden_layers)
+    config = copy.deepcopy(text_source)
+
+    raw_ids = dspark.get("target_layer_ids")
+    if (
+        not isinstance(raw_ids, (list, tuple))
+        or not raw_ids
+        or any(type(i) is not int for i in raw_ids)
+    ):
+        raise ValueError(
+            f"Ling DSpark bundle requires non-empty int target_layer_ids, got {raw_ids!r}"
+        )
+    raw_ids = list(raw_ids)
+
+    # SGLang namespaced_safetensors bundles store 0-based target decoder layer
+    # indices (e.g. [55, 63, 71] for a 72-layer target) and num_target_layers=72
+    # for target depth, capturing post-layer hidden_states + residual. vLLM's
+    # EagleModelMixin captures embeddings at 0 and post-layer outputs at 1..depth.
+    bundle_target_depth = dspark.get("target_depth")
+    if (
+        bundle_target_depth is None
+        and dspark.get("num_target_layers") == target_depth
+        and len(raw_ids) != target_depth
+    ):
+        bundle_target_depth = int(dspark["num_target_layers"])
+    resolved_target_depth = int(
+        bundle_target_depth if bundle_target_depth is not None else target_depth
+    )
+    if dspark.get("eagle_aux_hidden_state_layer_ids") is not None:
+        eagle_ids = [int(i) for i in dspark["eagle_aux_hidden_state_layer_ids"]]
+    elif getattr(hf_config, "dspark_bundle_format", None) == "namespaced_safetensors":
+        if any(not 0 <= i < resolved_target_depth for i in raw_ids):
+            raise ValueError(
+                "Namespaced Ling DSpark target_layer_ids must be in "
+                f"[0, {resolved_target_depth}), got {raw_ids!r}"
+            )
+        eagle_ids = [i + 1 for i in raw_ids]
+    else:
+        eagle_ids = list(raw_ids)
+
+    # Clear target-only sparse/hybrid/VL fields before applying draft overrides.
+    config.quantization_config = dspark.get("quantization_config", None)
+    config.index_compress_ratio = 1
+    config.index_weighted_pooling = False
+    config.index_topk = None
+    if hasattr(config, "index_kpool"):
+        config.index_kpool = None
+    config.use_attention_residual = False
+    config.attention_residual_block_size = 0
+    config.attn_res_split_attn_mlp = False
+    config.layer_group_size = 1
+    config.layers_block_type = None
+    config.short_conv_kernel_size = None
+    config.mrope_section = None
+    if isinstance(getattr(config, "rope_parameters", None), dict):
+        config.rope_parameters = dict(config.rope_parameters)
+        config.rope_parameters.pop("mrope_section", None)
+
+    for key, value in dspark.items():
+        if key in (
+            "num_target_layers",
+            "target_layer_ids",
+            "eagle_aux_hidden_state_layer_ids",
+            "target_depth",
+        ):
+            continue
+        setattr(config, key, value)
+
+    n_layers = int(config.num_hidden_layers)
+    config.layer_types = ["full_attention"] * n_layers
+    for limit_attr in ("expert_swiglu_limit_list", "share_expert_swiglu_limit_list"):
+        if limit_attr not in dspark and isinstance(getattr(config, limit_attr, None), list):
+            setattr(config, limit_attr, getattr(config, limit_attr)[:n_layers])
+
+    config.target_depth = resolved_target_depth
+    config.target_layer_ids = list(eagle_ids)
+    config.eagle_aux_hidden_state_layer_ids = list(eagle_ids)
+    config.num_target_layers = len(eagle_ids)
+    config.target_hidden_size = int(
+        dspark.get("target_hidden_size", text_source.hidden_size)
+    )
+    config.draft_vocab_size = int(
+        dspark.get("draft_vocab_size", text_source.vocab_size)
+    )
+    config.target_attn_input_strategy = dspark.get(
+        "target_attn_input_strategy", "mixed"
+    )
+    return config
+
+
 __all__ = [
     "BailingMoeV3TextConfig",
     "BailingMoeV3VisionConfig",
     "BailingMoeV3VLConfig",
+    "get_bailing_v3_dspark_config",
 ]

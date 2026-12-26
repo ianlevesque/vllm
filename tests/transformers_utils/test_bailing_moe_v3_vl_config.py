@@ -15,6 +15,7 @@ from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
     BailingMoeV3TextConfig,
     BailingMoeV3VisionConfig,
     BailingMoeV3VLConfig,
+    get_bailing_v3_dspark_config,
 )
 
 
@@ -196,3 +197,143 @@ def test_bailing_v3_vl_config_rejects_invalid_values():
                 text_config={field: value},
                 mrope_section=[8, 12, 12],
             )
+
+
+def _ling33_bundle_config(**dspark_overrides: Any) -> dict[str, Any]:
+    dspark = {
+        "architectures": ["LingV3ForCausalLMDSparkMLA"],
+        "attention_type": "mla",
+        "num_hidden_layers": 3,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 64,
+        "num_target_layers": 72,
+        "target_layer_ids": [55, 63, 71],
+        "first_k_dense_replace": 0,
+        "layer_group_size": 1,
+        "num_nextn_predict_layers": 0,
+        "block_size": 5,
+        "mask_token_id": 156894,
+        "markov_rank": 256,
+        "markov_head_type": "vanilla",
+        "confidence_head_with_markov": True,
+        "confidence_head_pre_norm": True,
+        "quantization_config": None,
+        "swa_window_size": 2048,
+        "num_experts": 128,
+        "num_experts_per_tok": 4,
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+    }
+    dspark.update(dspark_overrides)
+    return {
+        "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+        "model_type": "bailing_moe_v3_vl",
+        "dspark_bundle_format": "namespaced_safetensors",
+        "dspark_bundle_version": 1,
+        "quantization_config": {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        },
+        "text_config": {
+            "model_type": "bailing_hybrid",
+            "hidden_size": 4096,
+            "vocab_size": 157184,
+            "num_hidden_layers": 72,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "max_position_embeddings": 1048576,
+            "layer_group_size": [1, 1, 1, 1, 1, 1, 1, 0] * 9,
+            "index_compress_ratio": 4,
+            "index_topk": 2048,
+            "index_weighted_pooling": True,
+            "mrope_section": [8, 12, 12],
+            "rope_theta": 20_000_000,
+            "short_conv_kernel_size": 4,
+            "num_experts": 512,
+            "num_experts_per_tok": 8,
+            "expert_swiglu_limit_list": [0] * 64 + [10] * 8,
+            "share_expert_swiglu_limit_list": [0] * 64 + [10] * 8,
+        },
+        "dspark_config": dspark,
+    }
+
+
+def test_bailing_v3_dspark_namespaced_bundle_normalizes_and_builds_spec_config(
+    tmp_path: Path,
+):
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+
+    target_path = tmp_path / "target"
+    draft_path = tmp_path / "draft"
+    target_dict = _ling33_bundle_config()
+    target_dict.pop("dspark_bundle_format")
+    target_dict.pop("dspark_bundle_version")
+    target_dict.pop("dspark_config")
+    _write_config(target_path, target_dict)
+    _write_config(draft_path, _ling33_bundle_config())
+
+    loaded_draft = get_config(draft_path, trust_remote_code=False)
+    normalized = get_bailing_v3_dspark_config(loaded_draft)
+    assert normalized.architectures == ["LingV3ForCausalLMDSparkMLA"]
+    assert normalized.target_depth == 72
+    assert normalized.num_target_layers == 3
+    assert normalized.target_layer_ids == [56, 64, 72]
+    assert normalized.eagle_aux_hidden_state_layer_ids == [56, 64, 72]
+    assert normalized.target_hidden_size == 4096
+    assert normalized.draft_vocab_size == 157184
+    assert normalized.target_attn_input_strategy == "mixed"
+    assert normalized.layer_types == ["full_attention"] * 3
+    assert normalized.expert_swiglu_limit_list == [0, 0, 0]
+    assert normalized.share_expert_swiglu_limit_list == [0, 0, 0]
+    assert normalized.index_compress_ratio == 1
+    assert normalized.index_topk is None
+    assert normalized.mrope_section is None
+    assert "mrope_section" not in normalized.rope_parameters
+    assert normalized.quantization_config is None
+    assert normalized.mask_token_id == 156894
+
+    target_mc = ModelConfig(
+        model=str(target_path), tokenizer_mode="skip", max_model_len=1048576
+    )
+    target_pc = ParallelConfig(
+        tensor_parallel_size=8,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+        disable_custom_all_reduce=True,
+        distributed_executor_backend="external_launcher",
+    )
+    spec_cfg = SpeculativeConfig(
+        model=str(draft_path),
+        method="dspark",
+        num_speculative_tokens=5,
+        attention_backend="TRITON_MLA",
+        moe_backend="triton",
+        draft_load_config={"load_format": "auto"},
+        target_model_config=target_mc,
+        target_parallel_config=target_pc,
+    )
+    dmc = spec_cfg.draft_model_config
+    assert dmc.architectures == ["LingV3ForCausalLMDSparkMLA"]
+    assert dmc.quantization is None
+    assert dmc.uses_mrope is False
+    assert dmc.is_hybrid is False
+    assert dmc.is_moe is True
+    assert dmc.use_mla is True
+    assert spec_cfg.kv_cache_dtype == "auto"
+    assert dmc.hf_config.eagle_aux_hidden_state_layer_ids == [56, 64, 72]
+    assert dmc.hf_config.mask_token_id == 156894
+
+
+@pytest.mark.parametrize("bad_ids", [[55, 63, 72], [-1, 63, 71], [], [55, True]])
+def test_bailing_v3_dspark_namespaced_bundle_rejects_invalid_target_layer_ids(
+    bad_ids: list[Any],
+):
+    raw = _ling33_bundle_config(target_layer_ids=bad_ids)
+    loaded = BailingMoeV3VLConfig(**raw)
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        get_bailing_v3_dspark_config(loaded)

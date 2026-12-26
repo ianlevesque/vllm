@@ -861,6 +861,15 @@ class SpeculativeConfig:
             # Ripple's DFlash2 drafter is the one with NoPE layers.
             hf_config.update({"architectures": ["DFlash2RicursiveDraftModel"]})
             return hf_config
+        dspark_config = getattr(hf_config, "dspark_config", None)
+        if isinstance(dspark_config, dict) and "LingV3ForCausalLMDSparkMLA" in (
+            dspark_config.get("architectures") or []
+        ):
+            from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
+                get_bailing_v3_dspark_config,
+            )
+
+            return get_bailing_v3_dspark_config(hf_config)
         if initial_architecture == "LingV3ForCausalLMDSparkMLA":
             # A standalone Ling draft can share its model_type with an MTP target.
             return hf_config
