@@ -119,3 +119,49 @@ def csa_prefill_indices(
         _select(logits, out[lo:hi], prefix + lo, ratio, budget)
         # Free before the next tile's logits are allocated.
         del logits
+
+
+def csa_prefill_indices_bf16(
+    query,
+    weights,
+    cache,
+    block_table,
+    page_size,
+    prefix,
+    ratio,
+    budget,
+    out,
+):
+    """Fill prefill rows via bounded BF16 Tensor-Core scoring + Triton radix top-k.
+
+    Used on SM12x/non-DeepGEMM GPUs so long-context prefill avoids the tiny
+    FP32 einsum tile loop and full argsort fallback while keeping scratch <= 64 MiB.
+    """
+    rows, heads, dim = query.shape
+    short = min(rows, max(0, budget + ratio - 1 - prefix))
+    if short:
+        _select(None, out[:short], prefix, ratio, budget)
+    if short == rows:
+        return
+
+    blocks = (prefix + rows) // ratio
+    keys, k_scales = gather_csa_keys(cache, block_table, page_size, blocks, dim)
+    k_bf16 = keys.to(torch.bfloat16)
+    k_scales_f = k_scales.float()
+    t_step = max(1, min(128, (32 << 20) // (4 * max(1, blocks))))
+    for lo in range(short, rows, t_step):
+        hi = min(lo + t_step, rows)
+        t_cur = hi - lo
+        q_cur = query[lo:hi].to(torch.bfloat16).reshape(t_cur * heads, dim)
+        w_cur = weights[lo:hi].to(torch.float32).unsqueeze(-1)
+        b_step = max(1024, min(8192, (32 << 20) // (2 * max(1, t_cur * heads))))
+        scores = torch.empty((t_cur, blocks), dtype=torch.float32, device=query.device)
+        for b_lo in range(0, blocks, b_step):
+            b_hi = min(b_lo + b_step, blocks)
+            dots = torch.matmul(q_cur, k_bf16[b_lo:b_hi].t())
+            dots = dots.view(t_cur, heads, b_hi - b_lo).relu_()
+            part = (dots.float() * w_cur).sum(dim=1)
+            part.mul_(k_scales_f[b_lo:b_hi])
+            scores[:, b_lo:b_hi] = part
+        _select(scores, out[lo:hi], prefix + lo, ratio, budget)
+        del scores

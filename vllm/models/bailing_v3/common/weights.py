@@ -67,7 +67,9 @@ def merge_ling_mla_weights(
 
         if part is not None:
             if target not in pending:
-                pending[target] = (part, weight)
+                # Clone so streaming loaders (e.g. InstantTensor) cannot reuse
+                # the ring buffer backing the stashed split projection.
+                pending[target] = (part, weight.clone())
                 continue
             other_part, other = pending.pop(target)
             if part == other_part:

@@ -597,14 +597,16 @@ class LingCSAIndexer(nn.Module):
             self.use_fused_csa
             and (k & (k - 1)) == 0
             and k <= 2048
-            and k <= self.max_decode_blocks <= 65536
+            and k <= self.max_decode_blocks <= 262144
             and self.budget + self.ratio - 1 <= 8192
         )
-        # Mixed batches can have thousands of query rows. Bound the FP32
-        # score tile to 16 MiB, including on the stable-sort fallback.
+        # Mixed batches or 1M-context speculative verify can produce large
+        # score buffers. Bound scratch to 64 MiB (16 MiB on fallback sort).
         step = count
         if raw.num_prefills or not fused_select:
             step = max(1, (16 << 20) // (4 * self.max_decode_blocks))
+        elif count * self.max_decode_blocks * 4 > (64 << 20):
+            step = max(1, (64 << 20) // (4 * self.max_decode_blocks))
         for start in range(0, count, step):
             rows = slice(start, min(start + step, count))
             logical = raw.logical_positions[rows]
@@ -738,6 +740,29 @@ class LingCSAIndexer(nn.Module):
                 )
 
                 csa_prefill_indices(
+                    query[start:end],
+                    weights[start:end],
+                    cached,
+                    tables[req],
+                    compressed.storage_block_size,
+                    prefix,
+                    self.ratio,
+                    self.budget,
+                    self.topk_indices_buffer[start:end],
+                )
+                continue
+            if (
+                not reference
+                and self.use_fused_csa
+                and (self.n_heads, self.head_dim, self.ratio, self.budget)
+                == (32, 128, 4, 2048)
+                and self.max_decode_blocks <= 262144
+            ):
+                from vllm.models.bailing_v3.nvidia.ops.csa_prefill import (
+                    csa_prefill_indices_bf16,
+                )
+
+                csa_prefill_indices_bf16(
                     query[start:end],
                     weights[start:end],
                     cached,

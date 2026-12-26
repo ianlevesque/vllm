@@ -268,7 +268,7 @@ def _score_paged_keys(
     TILE: tl.constexpr,
     SKIP_UP_TO: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     start = tl.program_id(1) * TILE
     blocks = start + tl.arange(0, TILE)
     visible = (tl.load(logical + row) + 1) // R
